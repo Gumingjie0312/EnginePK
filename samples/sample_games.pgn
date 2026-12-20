@@ -1,0 +1,33 @@
+[Game "Chinese Chess"]
+[Event "机斗示例 · 一步杀"]
+[Site "本地"]
+[Date "2026.12.20"]
+[Round "1"]
+[Red "示例红方"]
+[Black "示例黑方"]
+[Result "1-0"]
+[Variant "Xiangqi"]
+[Format "ICCS"]
+[InitialFEN "4k4/1N1R1R3/9/9/9/9/4P4/9/9/4K4 w - - 0 1"]
+[Termination "将死"]
+
+1. d8e8 {车六平五} 1-0
+
+[Game "Chinese Chess"]
+[Event "机斗示例 · 长将循环"]
+[Site "本地"]
+[Date "2026.12.20"]
+[Round "2"]
+[Red "长将红方"]
+[Black "应将黑方"]
+[Result "0-1"]
+[Variant "Xiangqi"]
+[Format "ICCS"]
+[InitialFEN "4k4/R8/9/9/9/9/9/9/9/5K3 w - - 0 1"]
+[GameRule "中规（简化）"]
+[Termination "长将判负"]
+
+1. a8a9 {车九进一} e9e8 {将5进1}
+2. a9a8 {车九退一} e8e9 {将5退1}
+3. a8a9 {车九进一} e9e8 {将5进1}
+4. a9a8 {车九退一} e8e9 {将5退1} 0-1

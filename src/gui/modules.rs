@@ -1,0 +1,1988 @@
+//! 主页模块、左上角设置菜单、可交互棋盘、棋谱导入与云库界面。
+
+use super::super::platform::pick_record_folder;
+use super::*;
+use crate::i18n;
+
+impl GuiApp {
+    // ───────────────────────── 左上角菜单栏（设置统一入口） ─────────────────────────
+
+    fn menu_button(text: &str, active: bool, width: f32) -> egui::Button<'static> {
+        let p = theme::p();
+        egui::Button::new(RichText::new(text.to_string()).size(12.5).color(if active {
+            p.jade
+        } else {
+            p.text_soft
+        }))
+        .fill(if active {
+            p.card_selected
+        } else {
+            Color32::TRANSPARENT
+        })
+        .stroke(if active {
+            Stroke::new(1.0_f32, p.jade_dim)
+        } else {
+            Stroke::NONE
+        })
+        .corner_radius(8.0)
+        .min_size(Vec2::new(width, 30.0))
+    }
+
+    pub(super) fn menu_bar(&mut self, ui: &mut Ui) {
+        let p = theme::p();
+        let mut toggle = None;
+        let mut start_clicked = false;
+        let mut pause_clicked = false;
+        let mut stop_clicked = false;
+        let phase = self.phase;
+        let selected_count = self.config.selected.len();
+        let total_games = if self.total_games > 0 {
+            self.total_games
+        } else {
+            self.config.game.total_games
+        };
+        let running = self.running.is_some();
+        let locked = self.is_locked();
+        let pause_requested = self.pause_requested_ui;
+        let show_controls = matches!(
+            phase,
+            Phase::Initializing | Phase::Running | Phase::Pausing | Phase::Paused | Phase::Stopping
+        );
+        ui.horizontal(|ui| {
+            // EnginePK 品牌直接放在设置栏内；上方不再有单独的标题/品牌行。
+            let (mark_rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+            ui.painter()
+                .rect_filled(mark_rect, egui::CornerRadius::same(7), p.jade);
+            ui.painter().circle_stroke(
+                mark_rect.center(),
+                7.0,
+                Stroke::new(1.8_f32, Color32::from_rgb(246, 241, 227)),
+            );
+            ui.painter()
+                .circle_filled(mark_rect.center(), 2.5, Color32::from_rgb(246, 200, 95));
+            ui.add_space(2.0);
+            ui.label(RichText::new("EnginePK").size(17.0).strong().color(p.text));
+            ui.add_space(3.0);
+            ui.separator();
+            ui.add_space(2.0);
+            for kind in MenuKind::ALL {
+                let active = self.open_menu == Some(kind);
+                let resp = ui.add(Self::menu_button(kind.label(), active, 66.0));
+                if resp.clicked() {
+                    toggle = Some(kind);
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if show_controls {
+                    if ui
+                        .add_enabled(
+                            phase != Phase::Stopping,
+                            danger_button(i18n::t("停止", "Stop"), 68.0),
+                        )
+                        .on_hover_text(i18n::t(
+                            "停止整场对战；当前盘不保存，已完成棋谱保留",
+                            "Stop the match. The current game is not saved; finished records are kept.",
+                        ))
+                        .clicked()
+                    {
+                        stop_clicked = true;
+                    }
+                    let paused = matches!(phase, Phase::Paused) || pause_requested;
+                    if ui
+                        .add_enabled(
+                            matches!(phase, Phase::Running | Phase::Pausing | Phase::Paused),
+                            secondary_button(
+                                if paused {
+                                    i18n::t("继续", "Resume")
+                                } else {
+                                    i18n::t("暂停", "Pause")
+                                },
+                                76.0,
+                            ),
+                        )
+                        .clicked()
+                    {
+                        pause_clicked = true;
+                    }
+                } else if ui
+                    .add_enabled(
+                        selected_count >= 2 && !running && !locked,
+                        primary_button(i18n::t("开始对战", "Start Match"), 108.0),
+                    )
+                    .on_hover_text(i18n::t(
+                        "保存配置快照并调用 enginepk run --events jsonl",
+                        "Save the configuration snapshot and run enginepk run --events jsonl",
+                    ))
+                    .clicked()
+                {
+                    start_clicked = true;
+                }
+                ui.add_space(8.0);
+                // 对局进度与状态从原顶部品牌行移到设置栏右侧。
+                let (fg, bg) = phase.colors();
+                let status = egui::Frame::new()
+                    .fill(bg)
+                    .corner_radius(15.0)
+                    .inner_margin(egui::Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (dot_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                            ui.painter().circle_filled(dot_rect.center(), 3.5, fg);
+                            ui.label(RichText::new(phase.label()).size(12.0).color(fg));
+                        });
+                    });
+                status.response.on_hover_text(i18n::pick(
+                    format!(
+                        "对局 {}/{}：已分胜负 {}，和棋 {}；已导出棋谱 {} 份",
+                        self.finished_games,
+                        total_games,
+                        self.decided,
+                        self.draws,
+                        self.records.len()
+                    ),
+                    format!(
+                        "Games {}/{}: {} decisive, {} draws; {} record files exported",
+                        self.finished_games,
+                        total_games,
+                        self.decided,
+                        self.draws,
+                        self.records.len()
+                    ),
+                ));
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(i18n::pick(
+                        format!("对局 {} / {}", self.finished_games, total_games),
+                        format!("Games {} / {}", self.finished_games, total_games),
+                    ))
+                        .size(12.5)
+                        .color(p.text_soft),
+                );
+                ui.add_space(8.0);
+                let hint = if selected_count < 2 {
+                    i18n::t(
+                        "请添加并勾选至少 2 个引擎",
+                        "Add and select at least 2 engines",
+                    )
+                    .to_string()
+                } else {
+                    i18n::pick(
+                        format!(
+                            "{} · {} 秒 + {} 秒",
+                            i18n::rule_short(self.config.game.rule),
+                            self.config.game.game_time_sec,
+                            self.config.game.increment_sec
+                        ),
+                        format!(
+                            "{} · {}s + {}s",
+                            i18n::rule_short(self.config.game.rule),
+                            self.config.game.game_time_sec,
+                            self.config.game.increment_sec
+                        ),
+                    )
+                };
+                if ui.available_width() > 100.0 {
+                    ui.label(RichText::new(hint).size(11.0).color(if selected_count < 2 {
+                        p.amber
+                    } else {
+                        p.muted
+                    }));
+                }
+            });
+        });
+        if let Some(kind) = toggle {
+            self.open_menu = if self.open_menu == Some(kind) {
+                None
+            } else {
+                Some(kind)
+            };
+        }
+        if pause_clicked {
+            if matches!(phase, Phase::Paused) || pause_requested {
+                if self.send_control("resume") {
+                    self.pause_requested_ui = false;
+                }
+            } else if self.send_control("pause") {
+                self.pause_requested_ui = true;
+            }
+        }
+        if stop_clicked {
+            if self.send_control("stop") {
+                self.pause_requested_ui = false;
+                self.phase = Phase::Stopping;
+                self.thoughts[0].mode = EngineMode::Idle;
+                self.thoughts[1].mode = EngineMode::Idle;
+                if let Some(run) = self.running.as_mut() {
+                    run.stop_sent_at = Some(Instant::now());
+                }
+            }
+        }
+        if start_clicked {
+            self.open_menu = None;
+            self.start_match();
+        }
+    }
+
+    pub(super) fn draw_menu_popup(&mut self, ctx: &egui::Context) {
+        let Some(menu) = self.open_menu else {
+            return;
+        };
+        let p = theme::p();
+        let width = match menu {
+            MenuKind::Engines => 380.0,
+            MenuKind::Match => 560.0,
+            MenuKind::Records => 640.0,
+            MenuKind::Board => 440.0,
+            MenuKind::Theme => 420.0,
+            MenuKind::Modules => 520.0,
+            MenuKind::System => 460.0,
+        };
+        let mut close = false;
+        // 不使用遮罩层：界面保持原亮度，弹窗内控件直接接收点击；
+        // 顶部菜单在弹窗打开时仍可直接切换到另一个设置页。
+        let top_bar_height = 48.0_f32;
+        let mut popup_rect = None;
+        egui::Area::new(egui::Id::new("enginepk_settings_popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(16.0, 54.0))
+            .show(ctx, |ui| {
+                let response = egui::Frame::new()
+                    .fill(p.panel)
+                    .stroke(Stroke::new(1.0_f32, p.border_hi))
+                    .corner_radius(14.0)
+                    .inner_margin(egui::Margin::same(16))
+                    .show(ui, |ui| {
+                        ui.set_width(width);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(match menu {
+                                    MenuKind::Engines => i18n::t("引擎设置", "Engine settings"),
+                                    MenuKind::Match => i18n::t("对战设置", "Match settings"),
+                                    MenuKind::Records => i18n::t("棋谱设置", "Record settings"),
+                                    MenuKind::Board => i18n::t("棋盘设置", "Board settings"),
+                                    MenuKind::Theme => i18n::t("主题设置", "Theme settings"),
+                                    MenuKind::Modules => i18n::t("模块设置", "Module settings"),
+                                    MenuKind::System => i18n::t("系统设置", "System settings"),
+                                })
+                                .size(15.5)
+                                .strong()
+                                .color(p.text),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(i18n::t("收起", "Close"))
+                                                .size(11.5)
+                                                .color(p.muted),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    close = true;
+                                }
+                            });
+                        });
+                        ui.separator();
+                        match menu {
+                            MenuKind::Engines => self.menu_engines(ui),
+                            MenuKind::Match => self.menu_match(ui),
+                            MenuKind::Records => self.menu_records(ui),
+                            MenuKind::Board => self.menu_board(ui),
+                            MenuKind::Theme => self.menu_theme(ui),
+                            MenuKind::Modules => self.menu_modules(ui),
+                            MenuKind::System => self.menu_system(ui),
+                        }
+                    });
+                popup_rect = Some(response.response.rect);
+            });
+        if !close && ctx.input(|input| input.pointer.any_pressed()) {
+            if let Some(position) = ctx.input(|input| input.pointer.interact_pos()) {
+                let inside_popup = popup_rect.map_or(false, |rect| rect.contains(position));
+                if !inside_popup && position.y > top_bar_height {
+                    close = true;
+                }
+            }
+        }
+        if close {
+            self.open_menu = None;
+        }
+    }
+
+    fn menu_engines(&mut self, ui: &mut Ui) {
+        let p = theme::p();
+        ui.label(
+            RichText::new(i18n::t(
+                "每次对局都为红黑双方启动独立 UCI 进程。可添加任意支持中国象棋 UCI 的引擎；右侧/左侧“引擎管理”模块可勾选与移除。",
+                "Each game launches separate UCI processes for Red and Black. Add any Chinese-chess UCI engine; manage it in the Engines & Parameters module.",
+            ))
+            .size(11.5)
+            .color(p.muted),
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    !self.is_locked(),
+                    primary_button(i18n::t("＋ 添加引擎…", "+ Add engine…"), 132.0),
+                )
+                .clicked()
+            {
+                self.add_form = AddForm {
+                    open: true,
+                    ..Default::default()
+                };
+                self.open_menu = None;
+            }
+            if ui
+                .add_enabled(
+                    !self.is_locked(),
+                    secondary_button(i18n::t("重新探测全部", "Probe all"), 124.0),
+                )
+                .clicked()
+            {
+                let ids: Vec<String> = self
+                    .config
+                    .engines
+                    .iter()
+                    .map(|engine| engine.id.clone())
+                    .collect();
+                for id in ids {
+                    self.probe_status.remove(&id);
+                    self.start_probe(&id);
+                }
+            }
+        });
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(i18n::pick(
+                format!(
+                    "当前登记 {} 个引擎，已勾选 {} 个。勾选至少 2 个后可开始。",
+                    self.config.engines.len(),
+                    self.config.selected.len()
+                ),
+                format!(
+                    "{} engines registered, {} selected. Select at least 2 to start.",
+                    self.config.engines.len(),
+                    self.config.selected.len()
+                ),
+            ))
+            .size(11.0)
+            .color(p.text_soft),
+        );
+    }
+
+    fn menu_board(&mut self, ui: &mut Ui) {
+        let p = theme::p();
+        let locked = self.is_locked();
+        ui.label(
+            RichText::new(i18n::t(
+                "棋盘支持实况同步、自由走棋/悔棋、摆棋修改、设为起始局面。导入棋谱或云库结果可在“棋谱导入与云库”模块载入。",
+                "Live sync during games, free legal play/undo, position editing, and custom starting positions. Import or cloud results can be loaded in the Import & Cloud DB module.",
+            ))
+            .size(11.5)
+            .color(p.muted),
+        );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    !locked && self.board_mode != BoardMode::Play,
+                    secondary_button(i18n::t("走棋模式", "Play mode"), 96.0),
+                )
+                .clicked()
+            {
+                self.apply_board_action(BoardAction::ModePlay);
+            }
+            if ui
+                .add_enabled(
+                    !locked && self.board_mode != BoardMode::Edit,
+                    secondary_button(i18n::t("摆棋模式", "Edit mode"), 96.0),
+                )
+                .clicked()
+            {
+                self.apply_board_action(BoardAction::ModeEdit);
+            }
+            if ui
+                .add_enabled(!locked, secondary_button(i18n::t("撤销", "Undo"), 66.0))
+                .clicked()
+            {
+                self.apply_board_action(BoardAction::Undo);
+            }
+            if ui
+                .add_enabled(!locked, secondary_button(i18n::t("重置", "Reset"), 66.0))
+                .clicked()
+            {
+                self.apply_board_action(BoardAction::Reset);
+            }
+        });
+        ui.add_space(5.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    !locked,
+                    primary_button(i18n::t("设为对战起始局面", "Use as start position"), 148.0),
+                )
+                .clicked()
+            {
+                self.apply_board_action(BoardAction::SetStart);
+            }
+            if ui
+                .add_enabled(
+                    !locked && self.config.game.initial_fen.is_some(),
+                    secondary_button(i18n::t("清除自定义起始", "Clear custom start"), 124.0),
+                )
+                .clicked()
+            {
+                self.apply_board_action(BoardAction::ClearStart);
+            }
+        });
+        ui.add_space(6.0);
+        let fen = self.board_position.to_fen();
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(i18n::t("当前 FEN", "Current FEN"))
+                    .size(11.0)
+                    .color(p.muted),
+            );
+            if ui.small_button(i18n::t("复制", "Copy")).clicked() {
+                ui.ctx().copy_text(fen.clone());
+            }
+        });
+        let mut shown = fen.clone();
+        ui.add(
+            egui::TextEdit::multiline(&mut shown)
+                .font(egui::TextStyle::Monospace)
+                .desired_width(f32::INFINITY)
+                .desired_rows(2)
+                .interactive(false),
+        );
+        if let Some(message) = &self.board_message {
+            ui.add_space(3.0);
+            ui.add(egui::Label::new(RichText::new(message).size(11.0).color(p.text_soft)).wrap());
+        }
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(i18n::pick(
+                format!(
+                    "配置中的对战起始局面：{}",
+                    self.config
+                        .game
+                        .initial_fen
+                        .as_deref()
+                        .unwrap_or("标准初始局面")
+                ),
+                format!(
+                    "Configured starting position: {}",
+                    self.config
+                        .game
+                        .initial_fen
+                        .as_deref()
+                        .unwrap_or("standard initial position")
+                ),
+            ))
+            .size(10.5)
+            .color(p.faint),
+        );
+    }
+
+    fn menu_match(&mut self, ui: &mut Ui) {
+        let p = theme::p();
+        let locked = self.is_locked();
+        let mut game = self.config.game.clone();
+        let mut changed = false;
+        let mut rule_changed = false;
+        ui.add_enabled_ui(!locked, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                field_label(ui, i18n::t("总盘数", "Games"), |ui| {
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut game.total_games)
+                                .range(1..=100_000)
+                                .speed(1.0),
+                        )
+                        .on_hover_text(i18n::t(
+                            "所有已选引擎合计恰好进行这么多盘",
+                            "Play exactly this many games across all selected engines",
+                        ))
+                        .changed();
+                });
+                field_label(ui, i18n::t("循环棋规", "Rule set"), |ui| {
+                    let previous = game.rule;
+                    egui::ComboBox::from_id_salt("menu_rule_combo")
+                        .selected_text(i18n::rule_label(game.rule))
+                        .width(168.0)
+                        .show_ui(ui, |ui| {
+                            for rule in RuleSet::all() {
+                                ui.selectable_value(
+                                    &mut game.rule,
+                                    rule,
+                                    i18n::rule_label(rule),
+                                )
+                                .on_hover_text(i18n::rule_summary(rule));
+                            }
+                        });
+                    rule_changed |= previous != game.rule;
+                    changed |= previous != game.rule;
+                });
+                field_label(ui, i18n::t("局时（秒 / 方）", "Base time (s)"), |ui| {
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut game.game_time_sec)
+                                .range(1..=86_400)
+                                .speed(5.0),
+                        )
+                        .on_hover_text(i18n::t("每方初始思考时间", "Initial clock per side"))
+                        .changed();
+                });
+                field_label(ui, i18n::t("每步加秒", "Increment (s)"), |ui| {
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut game.increment_sec)
+                                .range(0..=3_600)
+                                .speed(1.0),
+                        )
+                        .on_hover_text(i18n::t(
+                            "每走完一步，给走子方加回的时间",
+                            "Seconds added to the mover's clock after each move",
+                        ))
+                        .changed();
+                });
+                field_label(ui, i18n::t("步时上限（秒）", "Move time (s)"), |ui| {
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut game.move_time_sec)
+                                .range(0..=86_400)
+                                .speed(1.0),
+                        )
+                        .on_hover_text(i18n::t(
+                            "单步硬上限；0 表示不额外限制，只受局时约束",
+                            "Per-move hard limit; 0 = no extra limit, clock only",
+                        ))
+                        .changed();
+                });
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                changed |= ui
+                    .checkbox(&mut game.ponder, i18n::t("后台思考", "Ponder"))
+                    .on_hover_text(i18n::t(
+                        "完整的 UCI 后台思考流程：预测对手应着、命中后继算、预测错误则停止重算",
+                        "Full UCI pondering: predict the reply, continue on ponderhit, stop and restart if wrong",
+                    ))
+                    .changed();
+                ui.add_space(12.0);
+                changed |= ui
+                    .checkbox(
+                        &mut game.swap_colors_each_game,
+                        i18n::t("每局交换红黑方", "Swap colors each game"),
+                    )
+                    .on_hover_text(i18n::t(
+                        "同一对引擎再次相遇时交换先后手（两引擎时即每局交换）。关闭后始终由选中顺序靠前者执红",
+                        "Swap sides whenever the same pair meets again (every game with two engines). When off, the first selected engine always plays Red.",
+                    ))
+                    .changed();
+            });
+        });
+        ui.add_space(6.0);
+        egui::Frame::new()
+            .fill(p.panel_alt)
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(i18n::rule_summary(game.rule))
+                            .size(11.5)
+                            .color(p.text_soft),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(i18n::t(
+                        "所有规则均为可程序化简化版本：共同处理将死/困毙、60 回合自然限着、无进攻子力和安全步数上限。实际裁决由本软件独立完成。",
+                        "All rule sets are deterministic simplified versions covering mate/stalemate, the 60-move rule, no attacking material and a safety ply limit. EnginePK adjudicates independently of engine preferences.",
+                    ))
+                    .size(10.8)
+                    .color(p.muted),
+                );
+            });
+        if locked {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(i18n::t(
+                    "对局进行中，对战设置已锁定；可先停止或等待结束。",
+                    "Match settings are locked while a match is running. Stop it or wait for it to finish.",
+                ))
+                    .size(11.0)
+                    .color(p.amber),
+            );
+        }
+        if changed {
+            self.config.game = game;
+            self.dirty = true;
+        }
+        if rule_changed && !locked {
+            let synced = crate::config::sync_rule_options(&mut self.config);
+            if !synced.is_empty() {
+                self.dirty = true;
+                self.set_notice(
+                    i18n::pick(
+                        format!(
+                            "已按「{}」自动设置引擎规则选项：{}",
+                            i18n::rule_short(self.config.game.rule),
+                            rule_sync_summary(&synced)
+                        ),
+                        format!(
+                            "Auto-selected engine rule options for {}: {}",
+                            i18n::rule_short(self.config.game.rule),
+                            rule_sync_summary(&synced)
+                        ),
+                    ),
+                    false,
+                );
+            }
+        }
+    }
+
+    fn dir_picker_row(ui: &mut Ui, label: &str, value: &mut String) -> bool {
+        let mut clicked = false;
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(88.0, 24.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.label(RichText::new(label).size(11.5).color(theme::p().muted));
+                },
+            );
+            ui.add(
+                egui::TextEdit::singleline(value)
+                    .desired_width(430.0)
+                    .hint_text(i18n::t(
+                        "输出文件夹（相对 config.json 所在目录）",
+                        "Output folder (relative to config.json)",
+                    )),
+            );
+            if ui
+                .add(secondary_button(i18n::t("选择…", "Choose…"), 68.0))
+                .clicked()
+            {
+                clicked = true;
+            }
+        });
+        clicked
+    }
+
+    fn menu_records(&mut self, ui: &mut Ui) {
+        let p = theme::p();
+        let locked = self.is_locked();
+        let mut game = self.config.game.clone();
+        let mut changed = false;
+        let mut choose: Option<usize> = None;
+        ui.label(
+            RichText::new(i18n::t(
+                "红胜、黑胜、和棋分别写入你指定的三个文件夹；每盘可同时导出多种格式。",
+                "Red wins, Black wins and draws each go to a folder you choose; every game can export several formats.",
+            ))
+                .size(11.5)
+                .color(p.muted),
+        );
+        ui.add_space(6.0);
+        ui.add_enabled_ui(!locked, |ui| {
+            if Self::dir_picker_row(
+                ui,
+                i18n::t("红胜文件夹", "Red-win folder"),
+                &mut game.record_dirs.red_win,
+            ) {
+                choose = Some(0);
+            }
+            if Self::dir_picker_row(
+                ui,
+                i18n::t("黑胜文件夹", "Black-win folder"),
+                &mut game.record_dirs.black_win,
+            ) {
+                choose = Some(1);
+            }
+            if Self::dir_picker_row(
+                ui,
+                i18n::t("和棋文件夹", "Draw folder"),
+                &mut game.record_dirs.draw,
+            ) {
+                choose = Some(2);
+            }
+            ui.add_space(5.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.label(
+                    RichText::new(i18n::t("导出格式", "Formats"))
+                        .size(11.5)
+                        .color(p.muted),
+                );
+                for format in RecordFormat::all() {
+                    let mut checked = game.record_formats.contains(&format);
+                    let short = match format {
+                        RecordFormat::Pgn => "PGN",
+                        RecordFormat::Txt => "TXT",
+                        RecordFormat::Json => "JSON",
+                    };
+                    if ui
+                        .checkbox(&mut checked, short)
+                        .on_hover_text(format.label_zh())
+                        .changed()
+                    {
+                        if checked {
+                            if !game.record_formats.contains(&format) {
+                                game.record_formats.push(format);
+                            }
+                        } else {
+                            game.record_formats.retain(|item| *item != format);
+                        }
+                        game.record_formats.sort();
+                        changed = true;
+                    }
+                }
+                ui.add_space(6.0);
+                changed |= ui
+                    .checkbox(
+                        &mut game.record_draws,
+                        i18n::t("保存和棋棋谱", "Save draw records"),
+                    )
+                    .on_hover_text(i18n::t(
+                        "默认开启：和棋也按格式写入和棋文件夹；关闭后只计统计",
+                        "On by default: draws are written to the draw folder like decisive games; off = statistics only",
+                    ))
+                    .changed();
+            });
+        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(i18n::t(
+                "PGN：ICCS 坐标 + 中文注释；TXT：中文纵线记谱、可直接阅读；JSON：含逐着 ICCS、中文记谱、FEN 与结果的结构化数据。",
+                "PGN: ICCS moves plus Chinese annotations; TXT: readable Chinese notation; JSON: structured per-move ICCS, Chinese notation, FEN and result.",
+            ))
+            .size(10.8)
+            .color(p.muted),
+        );
+        if let Some(index) = choose {
+            let current = match index {
+                0 => game.record_dirs.red_win.clone(),
+                1 => game.record_dirs.black_win.clone(),
+                _ => game.record_dirs.draw.clone(),
+            };
+            if let Some(path) = pick_record_folder(&current) {
+                let path = path.to_string_lossy().into_owned();
+                match index {
+                    0 => game.record_dirs.red_win = path,
+                    1 => game.record_dirs.black_win = path,
+                    _ => game.record_dirs.draw = path,
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.config.game = game;
+            self.dirty = true;
+        }
+    }
+
+    fn menu_theme(&mut self, ui: &mut Ui) {
+        let p = theme::p();
+        let mut theme_name = self.config.ui.theme.clone();
+        let mut density = self.config.ui.density.clone();
+        let mut changed = false;
+        for (id, label, description) in theme::THEMES {
+            let selected = theme_name == id;
+            let pal = theme::palette(id);
+            let response = egui::Frame::new()
+                .fill(if selected {
+                    p.card_selected
+                } else {
+                    p.panel_alt
+                })
+                .stroke(Stroke::new(
+                    if selected { 1.5_f32 } else { 1.0_f32 },
+                    if selected { p.jade } else { p.border },
+                ))
+                .corner_radius(10.0)
+                .inner_margin(egui::Margin::symmetric(12, 9))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        for color in [pal.bg, pal.jade, pal.amber, pal.red_soft, pal.text] {
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                            ui.painter().circle_filled(rect.center(), 7.5, color);
+                            ui.painter().circle_stroke(
+                                rect.center(),
+                                7.5,
+                                Stroke::new(1.0_f32, p.border_hi),
+                            );
+                        }
+                        ui.add_space(4.0);
+                        ui.vertical(|ui| {
+                            let (label, description) = match id {
+                                "ink" => (
+                                    i18n::t("墨玉", "Ink Jade"),
+                                    i18n::t("深墨绿底 · 玉色强调", "Dark ink green · jade accent"),
+                                ),
+                                "midnight" => (
+                                    i18n::t("夜蓝", "Midnight"),
+                                    i18n::t(
+                                        "午夜蓝底 · 电光青强调",
+                                        "Midnight blue · electric cyan accent",
+                                    ),
+                                ),
+                                "cinnabar" => (
+                                    i18n::t("朱砂", "Cinnabar"),
+                                    i18n::t(
+                                        "暖墨棕底 · 朱砂金强调",
+                                        "Warm brown · cinnabar gold accent",
+                                    ),
+                                ),
+                                "paper" => (
+                                    i18n::t("宣纸", "Paper"),
+                                    i18n::t(
+                                        "浅宣纸底 · 墨绿强调",
+                                        "Light paper · ink-green accent",
+                                    ),
+                                ),
+                                _ => (label, description),
+                            };
+                            ui.label(RichText::new(label).size(13.0).strong().color(p.text));
+                            ui.label(RichText::new(description).size(10.8).color(p.muted));
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if selected {
+                                ui.label(
+                                    RichText::new(i18n::t("当前", "Current"))
+                                        .size(11.0)
+                                        .color(p.jade),
+                                );
+                            }
+                        });
+                    });
+                })
+                .response;
+            let response = ui.interact(
+                response.rect,
+                ui.id().with(("enginepk_theme_card", id)),
+                Sense::click(),
+            );
+            if response.clicked() && theme_name != id {
+                theme_name = id.to_string();
+                changed = true;
+            }
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(i18n::t("界面密度 / 样式", "Density / style"))
+                    .size(11.5)
+                    .color(p.muted),
+            );
+            changed |= ui
+                .selectable_value(
+                    &mut density,
+                    "comfortable".into(),
+                    i18n::t("舒适", "Comfortable"),
+                )
+                .changed();
+            changed |= ui
+                .selectable_value(&mut density, "compact".into(), i18n::t("紧凑", "Compact"))
+                .changed();
+        });
+        ui.label(
+            RichText::new(i18n::t(
+                "颜色主题与密度即时生效并保存；主题包含配套的棋盘、文字、强调色与浅色宣纸配色。",
+                "Theme and density apply immediately and are saved. Each theme includes matching board, text and accent colors.",
+            ))
+            .size(10.8)
+            .color(p.muted),
+        );
+        if changed {
+            self.config.ui.theme = theme_name;
+            self.config.ui.density = density;
+            theme::apply_theme(&self.ctx, &self.config.ui.theme, &self.config.ui.density);
+            self.dirty = true;
+        }
+    }
+
+    fn menu_system(&mut self, ui: &mut Ui) {
+        let p = theme::p();
+        ui.label(
+            RichText::new(i18n::t(
+                "界面语言 / Interface language",
+                "Interface language / 界面语言",
+            ))
+            .size(11.5)
+            .strong()
+            .color(p.text_soft),
+        );
+        ui.horizontal_wrapped(|ui| {
+            let mut language = self.config.ui.language.clone();
+            for (code, label) in i18n::LANGUAGES {
+                ui.selectable_value(&mut language, code.to_string(), label);
+            }
+            if language != self.config.ui.language {
+                self.config.ui.language = language;
+                i18n::set_language(&self.config.ui.language);
+                self.dirty = true;
+                self.set_notice(
+                    i18n::t("界面语言已切换。", "Interface language changed."),
+                    false,
+                );
+            }
+        });
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(i18n::t(
+                "控制 EnginePK 运行期间的系统行为。此处的设置会保存到 config.json 的 ui 配置。",
+                "System behavior while EnginePK is running. These settings are saved in config.json under ui.",
+            ))
+            .size(11.5)
+            .color(p.muted),
+        );
+        ui.add_space(8.0);
+        let mut prevent = self.config.ui.prevent_sleep;
+        let changed = ui
+            .checkbox(
+                &mut prevent,
+                i18n::t("阻止设备睡眠", "Prevent device sleep"),
+            )
+            .on_hover_text(i18n::t(
+                "开启后，EnginePK 运行期间阻止系统因空闲自动睡眠；退出程序或在菜单关闭本项即恢复",
+                "While EnginePK is running, prevent idle system sleep. Turning this off or exiting restores your power settings.",
+            ))
+            .changed();
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(if self.sleep_guard.is_active() {
+                i18n::t(
+                    "当前状态：已启用（窗口运行期间生效）",
+                    "Status: enabled (active while this window is open)",
+                )
+            } else {
+                i18n::t("当前状态：未启用", "Status: disabled")
+            })
+            .size(11.0)
+            .color(if self.sleep_guard.is_active() {
+                p.jade
+            } else {
+                p.muted
+            }),
+        );
+        if changed {
+            match self.sleep_guard.set(prevent) {
+                Ok(()) => {
+                    self.config.ui.prevent_sleep = prevent;
+                    self.dirty = true;
+                    self.set_notice(
+                        if prevent {
+                            i18n::t(
+                                "已开启“阻止设备睡眠”：EnginePK 运行期间系统不会因空闲自动睡眠。",
+                                "Prevent device sleep is on: the system will not idle-sleep while EnginePK runs.",
+                            )
+                        } else {
+                            i18n::t(
+                                "已关闭“阻止设备睡眠”，系统恢复原来的空闲睡眠策略。",
+                                "Prevent device sleep is off; your normal idle-sleep policy is restored.",
+                            )
+                        },
+                        false,
+                    );
+                }
+                Err(error) => {
+                    self.config.ui.prevent_sleep = false;
+                    let _ = self.sleep_guard.set(false);
+                    self.set_notice(format!("{error}；“阻止设备睡眠”未启用。"), true);
+                }
+            }
+        }
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(i18n::t(
+                "实现：Windows 使用 SetThreadExecutionState；macOS 使用 caffeinate；Linux 使用 systemd-inhibit。\n不会阻止手动睡眠，也不强制关闭显示器。本选项只在 EnginePK 运行期间生效。",
+                "Implementation: SetThreadExecutionState on Windows, caffeinate on macOS, systemd-inhibit on Linux.\nIt never blocks manual sleep or forces the display off, and only applies while EnginePK is running.",
+            ))
+            .size(10.8)
+            .color(p.muted),
+        );
+    }
+
+    fn menu_modules(&mut self, ui: &mut Ui) {
+        let p = theme::p();
+        ui.label(
+            RichText::new(i18n::t(
+                "每个模块都可单独开启，并选择放在左侧栏、主区域或右侧栏；调整即时生效并写入配置。",
+                "Each module can be enabled separately and placed in the left sidebar, main area or right sidebar. Changes apply immediately and are saved.",
+            ))
+            .size(11.5)
+            .color(p.muted),
+        );
+        ui.add_space(6.0);
+        let mut changed = false;
+        let mut reset = false;
+        for index in 0..self.config.ui.modules.len() {
+            let id = self.config.ui.modules[index].id.clone();
+            ui.horizontal(|ui| {
+                let pref = &mut self.config.ui.modules[index];
+                changed |= ui
+                    .checkbox(&mut pref.enabled, i18n::module_label(&id))
+                    .changed();
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let previous = pref.zone;
+                    egui::ComboBox::from_id_salt(("module_zone", &id))
+                        .selected_text(zone_label(previous))
+                        .width(86.0)
+                        .show_ui(ui, |ui| {
+                            for zone in [ModuleZone::Left, ModuleZone::Main, ModuleZone::Right] {
+                                ui.selectable_value(&mut pref.zone, zone, zone_label(zone));
+                            }
+                        });
+                    changed |= previous != pref.zone;
+                    ui.label(
+                        RichText::new(i18n::t("位置", "Placement"))
+                            .size(10.5)
+                            .color(p.muted),
+                    );
+                });
+            });
+            if index + 1 < self.config.ui.modules.len() {
+                ui.separator();
+            }
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add(secondary_button(
+                    i18n::t("恢复默认布局", "Reset default layout"),
+                    124.0,
+                ))
+                .clicked()
+            {
+                reset = true;
+            }
+            ui.label(
+                RichText::new(i18n::t(
+                    "提示：关闭全部模块后仍可通过左上角菜单操作。",
+                    "Tip: all settings remain available from the top menus even if every module is disabled.",
+                ))
+                    .size(10.8)
+                    .color(p.muted),
+            );
+        });
+        if reset {
+            self.config.ui.modules = crate::config::default_module_prefs();
+            changed = true;
+        }
+        if changed {
+            self.dirty = true;
+        }
+    }
+
+    // ───────────────────────── 模块渲染与区域 ─────────────────────────
+
+    pub(super) fn render_side_zone(&mut self, ui: &mut Ui, zone: ModuleZone) {
+        let ids: Vec<String> = self
+            .config
+            .ui
+            .modules
+            .iter()
+            .filter(|pref| pref.enabled && pref.zone == zone)
+            .map(|pref| pref.id.clone())
+            .collect();
+        let zone_name = zone_label(zone);
+        ScrollArea::vertical()
+            .id_salt(("enginepk_zone_scroll", zone_name))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if ids.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(36.0);
+                        ui.label(
+                            RichText::new(i18n::pick(
+                                format!("{zone_name}暂无启用的模块"),
+                                format!("No enabled modules in {zone_name}"),
+                            ))
+                            .size(12.0)
+                            .color(theme::p().muted),
+                        );
+                        ui.label(
+                            RichText::new(i18n::t(
+                                "打开左上角「模块」菜单可开启模块并移动位置",
+                                "Use the Modules menu to enable or move modules",
+                            ))
+                            .size(11.0)
+                            .color(theme::p().faint),
+                        );
+                    });
+                    return;
+                }
+                for (index, id) in ids.iter().enumerate() {
+                    if index > 0 {
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                    }
+                    self.render_module(ui, id);
+                }
+                ui.add_space(10.0);
+            });
+    }
+
+    fn render_module(&mut self, ui: &mut Ui, id: &str) {
+        match id {
+            "engines" => self.module_engines(ui),
+            "board" => self.board_module(ui),
+            "thoughts" => self.thoughts_module(ui),
+            "history" => self.history_card(ui),
+            "records" => self.records_module(ui),
+            _ => {}
+        }
+    }
+
+    fn module_engines(&mut self, ui: &mut Ui) {
+        Self::sidebar_heading(
+            ui,
+            i18n::t("引擎管理与参数", "Engines & Parameters"),
+            &i18n::pick(
+                format!("{} 个配置", self.config.engines.len()),
+                format!("{} configured", self.config.engines.len()),
+            ),
+        );
+        ui.label(
+            RichText::new(i18n::t(
+                "勾选至少两个引擎。三个及以上自动两两轮战，先后手交替。",
+                "Select at least two engines. Three or more play a round robin; colors alternate between meetings.",
+            ))
+                .size(11.0)
+                .color(theme::p().muted),
+        );
+        ui.add_space(4.0);
+        if self.config.engines.is_empty() {
+            self.empty_engines(ui);
+        } else {
+            let mut index = 0;
+            while index < self.config.engines.len() {
+                self.engine_card(ui, index);
+                ui.add_space(7.0);
+                index += 1;
+            }
+        }
+        let locked = self.is_locked();
+        let add_width = ui.available_width();
+        if ui
+            .add_enabled(
+                !locked,
+                secondary_button(i18n::t("＋  添加引擎", "+ Add engine"), add_width),
+            )
+            .on_hover_text(i18n::t(
+                "选择本机其他 UCI 引擎；添加后自动探测选项",
+                "Choose a UCI engine executable; its options are probed after adding",
+            ))
+            .clicked()
+        {
+            self.add_form = AddForm {
+                open: true,
+                ..Default::default()
+            };
+        }
+    }
+
+    pub(super) fn transport_strip(&mut self, ui: &mut Ui) {
+        let p = theme::p();
+        let notice = self.notice.as_ref().map(|n| (n.text.clone(), n.error));
+        let phase = self.phase;
+        let progress = if self.total_games > 0 {
+            self.finished_games as f32 / self.total_games as f32
+        } else {
+            0.0
+        };
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(i18n::t("对战控制台", "Match console"))
+                        .size(15.0)
+                        .strong()
+                        .color(p.text),
+                );
+                if let Some(game_no) = self.current_game {
+                    ui.label(
+                        RichText::new(i18n::pick(
+                            format!(
+                                "第 {game_no} / {} 盘 · 第 {} 轮",
+                                self.total_games, self.round
+                            ),
+                            format!(
+                                "Game {game_no} / {} · Round {}",
+                                self.total_games, self.round
+                            ),
+                        ))
+                        .size(11.5)
+                        .color(p.muted),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(i18n::pick(
+                            format!(
+                                "{} · {} 盘 · {} 秒 + {} 秒 · {}",
+                                i18n::rule_label(self.config.game.rule),
+                                self.config.game.total_games,
+                                self.config.game.game_time_sec,
+                                self.config.game.increment_sec,
+                                if self.config.game.ponder {
+                                    "后台思考 开"
+                                } else {
+                                    "后台思考 关"
+                                }
+                            ),
+                            format!(
+                                "{} · {} games · {}s + {}s · {}",
+                                i18n::rule_label(self.config.game.rule),
+                                self.config.game.total_games,
+                                self.config.game.game_time_sec,
+                                self.config.game.increment_sec,
+                                if self.config.game.ponder {
+                                    "Pondering on"
+                                } else {
+                                    "Pondering off"
+                                }
+                            ),
+                        ))
+                        .size(11.2)
+                        .color(p.muted),
+                    );
+                }
+            });
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                if self.is_active_phase() {
+                    if matches!(phase, Phase::Initializing | Phase::Running | Phase::Pausing) {
+                        ui.add(egui::Spinner::new().size(13.0).color(p.jade));
+                    }
+                }
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(if self.status_message.is_empty() {
+                            phase.label()
+                        } else {
+                            &self.status_message
+                        })
+                        .size(11.5)
+                        .color(p.text_soft),
+                    )
+                    .truncate(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(i18n::pick(
+                            format!(
+                                "已完成 {} / {} · 分胜负 {} · 和棋 {} · 棋谱 {} 份",
+                                self.finished_games,
+                                self.total_games,
+                                self.decided,
+                                self.draws,
+                                self.records.len()
+                            ),
+                            format!(
+                                "Finished {} / {} · Decisive {} · Draws {} · Records {}",
+                                self.finished_games,
+                                self.total_games,
+                                self.decided,
+                                self.draws,
+                                self.records.len()
+                            ),
+                        ))
+                        .size(11.0)
+                        .color(p.muted),
+                    );
+                });
+            });
+            thin_progress(ui, progress);
+            if let Some((text, error)) = notice {
+                ui.add_space(4.0);
+                egui::Frame::new()
+                    .fill(if error { p.red_dim } else { p.jade_dark })
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(RichText::new(text).size(11.2).color(if error {
+                                p.red_soft
+                            } else {
+                                p.jade
+                            }))
+                            .wrap(),
+                        );
+                    });
+            }
+        });
+    }
+
+    fn is_active_phase(&self) -> bool {
+        self.running.is_some()
+            || matches!(
+                self.phase,
+                Phase::Initializing
+                    | Phase::Running
+                    | Phase::Pausing
+                    | Phase::Paused
+                    | Phase::Stopping
+            )
+    }
+
+    pub(super) fn main_zone(&mut self, ui: &mut Ui) {
+        let outer_width = ui.available_width();
+        ScrollArea::vertical()
+            .id_salt("enginepk_main_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_max_width(outer_width);
+                ui.set_width(outer_width);
+                self.transport_strip(ui);
+                let ids: Vec<String> = self
+                    .config
+                    .ui
+                    .modules
+                    .iter()
+                    .filter(|pref| pref.enabled && pref.zone == ModuleZone::Main)
+                    .map(|pref| pref.id.clone())
+                    .collect();
+                for id in ids {
+                    ui.add_space(10.0);
+                    self.render_module(ui, &id);
+                }
+                ui.add_space(14.0);
+            });
+    }
+
+    fn thoughts_module(&mut self, ui: &mut Ui) {
+        let available = ui.available_width();
+        if available < 620.0 {
+            let height = if self.config.ui.density == "compact" {
+                236.0
+            } else {
+                276.0
+            };
+            self.thought_panel(ui, Color::Red, available, height);
+            ui.add_space(8.0);
+            self.thought_panel(ui, Color::Black, available, height);
+        } else {
+            let gap = 12.0;
+            let width = ((available - gap) / 2.0).floor();
+            let height = if self.config.ui.density == "compact" {
+                236.0
+            } else {
+                276.0
+            };
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for side in [Color::Red, Color::Black] {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(width, height),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_min_width(width);
+                            ui.set_max_width(width);
+                            self.thought_panel(ui, side, width, height);
+                        },
+                    );
+                }
+            });
+        }
+    }
+
+    // ───────────────────────── 棋盘模块 ─────────────────────────
+
+    fn board_module(&mut self, ui: &mut Ui) {
+        let p = theme::p();
+        let locked = self.is_locked();
+        let mut action = BoardAction::None;
+        let mut click = (None, None);
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(i18n::t("棋盘", "Board"))
+                        .size(15.5)
+                        .strong()
+                        .color(p.text),
+                );
+                let (badge, badge_color, badge_bg) = if locked {
+                    (i18n::t("实况同步", "Live sync"), p.jade, p.jade_dark)
+                } else {
+                    match self.board_mode {
+                        BoardMode::Play => (i18n::t("自由走棋", "Free play"), p.jade, p.jade_dark),
+                        BoardMode::Edit => {
+                            (i18n::t("摆棋编辑", "Position editor"), p.amber, p.amber_dim)
+                        }
+                    }
+                };
+                egui::Frame::new()
+                    .fill(badge_bg)
+                    .corner_radius(9.0)
+                    .inner_margin(egui::Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(badge).size(10.5).color(badge_color));
+                    });
+                let valid = self.board_valid();
+                let side = valid
+                    .as_ref()
+                    .map(|position| position.side_to_move())
+                    .unwrap_or(self.board_position.side_to_move());
+                ui.label(
+                    RichText::new(i18n::pick(
+                        format!("轮到{}行棋", side.label_zh()),
+                        format!(
+                            "{} to move",
+                            if side == Color::Red { "Red" } else { "Black" }
+                        ),
+                    ))
+                    .size(11.5)
+                    .color(p.text_soft),
+                );
+                if let Some(valid) = &valid {
+                    if valid.is_in_check_for(side) {
+                        ui.label(
+                            RichText::new(i18n::t("将军！", "Check!"))
+                                .size(11.5)
+                                .strong()
+                                .color(p.red_soft),
+                        );
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if locked {
+                        ui.label(
+                            RichText::new(i18n::t(
+                                "对局中只读 · 跟随 CLI 事件",
+                                "Read-only during a game · follows CLI events",
+                            ))
+                            .size(10.5)
+                            .color(p.muted),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(i18n::t(
+                                "点击棋子 → 点击目标格；右键取消/擦除",
+                                "Click a piece, then a target square; right-click cancels/erases",
+                            ))
+                            .size(10.5)
+                            .color(p.muted),
+                        );
+                    }
+                });
+            });
+            ui.add_space(2.0);
+            if !locked {
+                ui.horizontal_wrapped(|ui| {
+                    let in_play = self.board_mode == BoardMode::Play;
+                    if ui
+                        .add(if in_play {
+                            primary_button(i18n::t("走棋", "Play"), 74.0)
+                        } else {
+                            secondary_button(i18n::t("走棋", "Play"), 74.0)
+                        })
+                        .clicked()
+                    {
+                        action = BoardAction::ModePlay;
+                    }
+                    if ui
+                        .add(if in_play {
+                            secondary_button(i18n::t("摆棋", "Edit"), 74.0)
+                        } else {
+                            primary_button(i18n::t("摆棋", "Edit"), 74.0)
+                        })
+                        .on_hover_text(
+                            "自由放置/擦除棋子并可切换行棋方；仅影响当前棋盘，不自动写入对战",
+                        )
+                        .clicked()
+                    {
+                        action = BoardAction::ModeEdit;
+                    }
+                    ui.separator();
+                    if ui
+                        .add(secondary_button(i18n::t("撤销", "Undo"), 64.0))
+                        .clicked()
+                    {
+                        action = BoardAction::Undo;
+                    }
+                    if ui
+                        .add(secondary_button(i18n::t("重置", "Reset"), 64.0))
+                        .clicked()
+                    {
+                        action = BoardAction::Reset;
+                    }
+                    if ui
+                        .add(secondary_button(
+                            i18n::t("设为起始局面", "Set as start"),
+                            116.0,
+                        ))
+                        .on_hover_text(
+                            "把当前合法局面写入 config.json 的 initial_fen，下一场对战从该局面开始",
+                        )
+                        .clicked()
+                    {
+                        action = BoardAction::SetStart;
+                    }
+                    if ui
+                        .add_enabled(
+                            self.config.game.initial_fen.is_some(),
+                            secondary_button(i18n::t("清除起始", "Clear start"), 84.0),
+                        )
+                        .clicked()
+                    {
+                        action = BoardAction::ClearStart;
+                    }
+                });
+                ui.add_space(3.0);
+            }
+            let start_x = ui.cursor().min.x;
+            let max_width = ui.available_width();
+            let canvas_size = (max_width / 10.2).clamp(27.0, 42.0).floor() * 10.0;
+            ui.horizontal(|ui| {
+                ui.add_space(((max_width - canvas_size) * 0.5).max(0.0));
+                click = self.draw_board_canvas(ui);
+            });
+            let _ = start_x;
+            ui.add_space(3.0);
+            if self.board_mode == BoardMode::Edit && !locked {
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(i18n::t("摆棋棋子", "Palette"))
+                            .size(11.0)
+                            .color(p.muted),
+                    );
+                    for color in [Color::Red, Color::Black] {
+                        for kind in [
+                            PieceKind::General,
+                            PieceKind::Advisor,
+                            PieceKind::Elephant,
+                            PieceKind::Horse,
+                            PieceKind::Rook,
+                            PieceKind::Cannon,
+                            PieceKind::Pawn,
+                        ] {
+                            let piece = Piece::new(color, kind);
+                            let selected = !self.edit_erase && self.edit_piece == Some(piece);
+                            let mut text = RichText::new(piece_short_name(piece)).size(12.5);
+                            if color == Color::Red {
+                                text = text.color(p.board_red);
+                            } else {
+                                text = text.color(p.board_black);
+                            }
+                            if ui
+                                .selectable_label(selected, text)
+                                .on_hover_text(format!(
+                                    "{}·{}",
+                                    color.label_zh(),
+                                    piece_short_name(piece)
+                                ))
+                                .clicked()
+                            {
+                                self.edit_piece = Some(piece);
+                                self.edit_erase = false;
+                            }
+                        }
+                        ui.separator();
+                    }
+                    if ui
+                        .selectable_label(self.edit_erase, i18n::t("擦除", "Erase"))
+                        .on_hover_text("选中后点击格子清空；任何模式下右键格子也可清空")
+                        .clicked()
+                    {
+                        self.edit_erase = true;
+                    }
+                    ui.separator();
+                    ui.label(
+                        RichText::new(i18n::t("行棋方", "Side to move"))
+                            .size(11.0)
+                            .color(p.muted),
+                    );
+                    ui.selectable_value(
+                        &mut self.board_position.side_to_move,
+                        Color::Red,
+                        i18n::t("红方走", "Red to move"),
+                    );
+                    ui.selectable_value(
+                        &mut self.board_position.side_to_move,
+                        Color::Black,
+                        i18n::t("黑方走", "Black to move"),
+                    );
+                });
+            }
+            if let Some(message) = &self.board_message {
+                ui.add_space(3.0);
+                ui.add(
+                    egui::Label::new(RichText::new(message).size(11.0).color(p.text_soft)).wrap(),
+                );
+            }
+            let valid = self.board_valid();
+            let shown_fen = valid
+                .as_ref()
+                .map(|position| position.to_fen())
+                .unwrap_or_else(|| self.board_position.to_fen());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(if valid.is_some() {
+                        i18n::t("当前局面 FEN", "Current FEN")
+                    } else {
+                        i18n::t(
+                            "局面不合法（暂存 FEN，切回走棋前需修正）",
+                            "Invalid position (fix it before playing)",
+                        )
+                    })
+                    .size(10.5)
+                    .color(if valid.is_some() { p.muted } else { p.amber }),
+                );
+                if ui.small_button(i18n::t("复制", "Copy")).clicked() {
+                    ui.ctx().copy_text(shown_fen.clone());
+                }
+                let initial_label = if self.config.game.initial_fen.is_some() {
+                    i18n::t("对战起始：自定义局面", "Start: custom position")
+                } else {
+                    i18n::t("对战起始：标准初始局面", "Start: standard initial position")
+                };
+                ui.label(RichText::new(initial_label).size(10.5).color(p.faint));
+            });
+            let mut fen_display = shown_fen;
+            ui.add(
+                egui::TextEdit::singleline(&mut fen_display)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(f32::INFINITY)
+                    .interactive(false),
+            );
+        });
+        if click.0.is_some() || click.1.is_some() {
+            self.handle_board_click(click.0, click.1);
+        }
+        self.apply_board_action(action);
+    }
+
+    // ───────────────────────── 棋谱导入与云库模块 ─────────────────────────
+
+    fn records_module(&mut self, ui: &mut Ui) {
+        let p = theme::p();
+        let mut import_single = false;
+        let mut import_multi = false;
+        let mut clear_imports = false;
+        let mut query_current = false;
+        let mut query_batch = false;
+        let mut load_import: Option<(usize, bool)> = None;
+        let mut load_cloud: Option<usize> = None;
+        let mut threshold = self.config.ui.cloud_score_threshold;
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(i18n::t("棋谱导入与云库", "Import & Cloud DB"))
+                        .size(15.5)
+                        .strong()
+                        .color(p.text),
+                );
+                ui.label(
+                    RichText::new(i18n::t(
+                        "导入初始棋谱 / 局面；在棋盘上修改；再到云库按分差筛选不平衡局面",
+                        "Import games/positions, edit them on the board, then filter unbalanced positions with the cloud database",
+                    ))
+                        .size(10.8)
+                        .color(p.muted),
+                );
+            });
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(secondary_button(
+                        i18n::t("导入单个棋谱…", "Import file…"),
+                        128.0,
+                    ))
+                    .on_hover_text(i18n::t(
+                        "支持 .pgn（可多局）、.json、.fen、.txt；UTF-8",
+                        "Supports .pgn (multiple games), .json, .fen and .txt; UTF-8",
+                    ))
+                    .clicked()
+                {
+                    import_single = true;
+                }
+                if ui
+                    .add(primary_button(i18n::t("批量导入…", "Import many…"), 104.0))
+                    .on_hover_text(i18n::t(
+                        "一次选择多个棋谱/局面文件并合并到下方列表",
+                        "Choose several game/position files at once and append them to the list",
+                    ))
+                    .clicked()
+                {
+                    import_multi = true;
+                }
+                if ui
+                    .add_enabled(
+                        !self.imported_positions.is_empty(),
+                        secondary_button(i18n::t("清空列表", "Clear list"), 84.0),
+                    )
+                    .clicked()
+                {
+                    clear_imports = true;
+                }
+                ui.label(
+                    RichText::new(i18n::pick(
+                        format!("已载入 {} 个局面/棋谱", self.imported_positions.len()),
+                        format!("{} positions/games loaded", self.imported_positions.len()),
+                    ))
+                    .size(11.0)
+                    .color(p.text_soft),
+                );
+            });
+            ui.label(
+                RichText::new(i18n::t(
+                    "支持：PGN（ICCS 坐标，可多局/Root FEN）、JSON（机斗棋谱或 FEN 数组）、FEN（每行一个）、TXT（机斗文本棋谱或 FEN 行）。",
+                    "Supported: PGN (ICCS, multiple games / InitialFEN), JSON (Game records or FEN arrays), FEN (one per line), TXT (text records or FEN lines).",
+                ))
+                    .size(10.5)
+                    .color(p.faint),
+            );
+            if !self.import_errors.is_empty() {
+                ui.add_space(2.0);
+                for error in self.import_errors.iter().take(3) {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("导入错误：{error}")).size(11.0).color(p.red_soft),
+                        )
+                        .wrap(),
+                    );
+                }
+            }
+            if !self.imported_positions.is_empty() {
+                ui.add_space(3.0);
+                ScrollArea::vertical()
+                    .id_salt("enginepk_import_list")
+                    .max_height(138.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for index in 0..self.imported_positions.len() {
+                            let position = &self.imported_positions[index];
+                            ui.horizontal(|ui| {
+                                let prefix = position
+                                    .result
+                                    .as_deref()
+                                    .map(|result| format!("[{result}] "))
+                                    .unwrap_or_default();
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "{prefix}{} · {} 着",
+                                            position.display_name(),
+                                            position.moves.len()
+                                        ))
+                                        .size(11.4)
+                                        .color(p.text_soft),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(format!(
+                                    "{}\n起始：{}\n终局：{}\n来源：{}",
+                                    position.display_name(),
+                                    position.start_fen,
+                                    position.final_fen,
+                                    position.source
+                                ));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("终局").on_hover_text("把终局局面载入棋盘（可在棋盘上修改）").clicked() {
+                                        load_import = Some((index, true));
+                                    }
+                                    if ui.small_button("初始").on_hover_text("把初始局面载入棋盘").clicked() {
+                                        load_import = Some((index, false));
+                                    }
+                                });
+                            });
+                        }
+                    });
+            }
+            ui.add_space(5.0);
+            ui.separator();
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(i18n::t("云库不平衡局面", "Cloud DB: unbalanced positions"))
+                        .size(13.5)
+                        .strong()
+                        .color(p.text),
+                );
+                ui.label(RichText::new("数据源：中国象棋云库 chessdb.cn").size(10.5).color(p.faint));
+            });
+            ui.label(
+                RichText::new(i18n::t(
+                    "给定红方视角分差阈值 |score_red|；查询当前棋盘，或批量查询导入局面的终局，只列出达到阈值的局面。云库的 score 为行棋方视角，已换算为红方视角。",
+                    "Set a threshold on |score_red| (Red perspective). Query the current board or all imported final positions; only positions reaching the threshold are listed. Cloud scores are side-to-move perspective and converted to Red perspective.",
+                ))
+                    .size(10.8)
+                    .color(p.muted),
+            );
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(i18n::t("分数差阈值", "Score gap threshold"))
+                        .size(11.5)
+                        .color(p.text_soft),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut threshold)
+                        .range(0..=30_000)
+                        .speed(10.0),
+                )
+                .on_hover_text("只保留 |红方视角分数| >= 阈值的局面；0 表示列出云库有记录的全部局面");
+                if ui
+                    .add_enabled(
+                        !self.cloud_running,
+                        primary_button(i18n::t("查询当前棋盘", "Query board"), 128.0),
+                    )
+                    .clicked()
+                {
+                    query_current = true;
+                }
+                if ui
+                    .add_enabled(
+                        !self.cloud_running && !self.imported_positions.is_empty(),
+                        secondary_button(i18n::t("筛选导入局面", "Filter imported"), 124.0),
+                    )
+                    .on_hover_text(format!(
+                        "对导入列表中的终局逐一查询云库（每批最多 {} 个，按阈值筛选）",
+                        cloud::MAX_CLOUD_BATCH
+                    ))
+                    .clicked()
+                {
+                    query_batch = true;
+                }
+                if self.cloud_running {
+                    ui.add(egui::Spinner::new().size(13.0).color(p.jade));
+                }
+                ui.label(RichText::new(&self.cloud_status).size(10.8).color(p.text_soft));
+            });
+            ui.label(
+                RichText::new("阈值单位与云库 score 一致；将杀分数为 ±29999。只查询列表中的现有局面，不遍历云库搜索所有可能局面。")
+                    .size(10.2)
+                    .color(p.faint),
+            );
+            let filtered: Vec<(usize, &CloudResult)> = self
+                .cloud_results
+                .iter()
+                .enumerate()
+                .filter(|(_, result)| {
+                    result.status == CloudStatus::Found && result.advantage >= threshold
+                })
+                .collect();
+            if !self.cloud_results.is_empty() {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "达到阈值的不平衡局面：{} / {}（|红方视角分数| ≥ {}）",
+                        filtered.len(),
+                        self.cloud_results.len(),
+                        threshold
+                    ))
+                    .size(11.2)
+                    .color(if filtered.is_empty() { p.muted } else { p.jade }),
+                );
+                if !filtered.is_empty() {
+                    ScrollArea::vertical()
+                        .id_salt("enginepk_cloud_results")
+                        .max_height(152.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for (result_index, result) in filtered {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "红方视角 {:>6} ｜ 分差 {:>5} ｜ 推测步 {}",
+                                            result.advantage_text(),
+                                            result.advantage,
+                                            result
+                                                .best_move_chinese
+                                                .as_deref()
+                                                .unwrap_or("—")
+                                        ))
+                                        .size(11.2)
+                                        .monospace()
+                                        .color(p.text_soft),
+                                    )
+                                    .on_hover_text(format!(
+                                        "{}\n{}\nFEN：{}\n{}",
+                                        result.source,
+                                        result.status.label_zh(),
+                                        result.fen,
+                                        result.detail
+                                    ));
+                                    ui.label(
+                                        RichText::new(truncate_chars(&result.source, 20))
+                                            .size(10.6)
+                                            .color(p.muted),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui
+                                            .small_button("载入棋盘")
+                                            .on_hover_text("把此云库局面的 FEN 载入棋盘，可继续修改或设为起始局面")
+                                            .clicked()
+                                        {
+                                            load_cloud = Some(result_index);
+                                        }
+                                    });
+                                });
+                            }
+                        });
+                } else if !self.cloud_results.is_empty() {
+                    ui.label(
+                        RichText::new("本批局面没有达到当前分差阈值；可降低阈值再点击查询。")
+                            .size(10.8)
+                            .color(p.muted),
+                    );
+                }
+            }
+        });
+        if threshold != self.config.ui.cloud_score_threshold {
+            self.config.ui.cloud_score_threshold = threshold;
+            self.dirty = true;
+        }
+        if import_single {
+            self.import_dialog(false);
+        }
+        if import_multi {
+            self.import_dialog(true);
+        }
+        if clear_imports {
+            self.imported_positions.clear();
+            self.import_errors.clear();
+            self.cloud_results.clear();
+            self.cloud_status = "尚未查询云库".into();
+        }
+        if let Some((index, use_final)) = load_import {
+            self.load_imported_position(index, use_final);
+        }
+        if query_current {
+            self.start_cloud_query(false);
+        }
+        if query_batch {
+            self.start_cloud_query(true);
+        }
+        if let Some(index) = load_cloud {
+            self.load_cloud_result(index);
+        }
+    }
+}
+
+fn zone_label(zone: ModuleZone) -> &'static str {
+    match zone {
+        ModuleZone::Left => i18n::t("左侧栏", "Left"),
+        ModuleZone::Main => i18n::t("主区域", "Main"),
+        ModuleZone::Right => i18n::t("右侧栏", "Right"),
+    }
+}

@@ -1,0 +1,47 @@
+//! 跨平台文件/文件夹选择：使用 rfd 的系统原生对话框（Windows、macOS、Linux portal）。
+
+use rfd::FileDialog;
+use std::path::PathBuf;
+
+fn executable_filters() -> Vec<&'static str> {
+    if cfg!(windows) {
+        vec!["exe"]
+    } else if cfg!(target_os = "macos") {
+        vec!["app", "dylib", "bin"]
+    } else {
+        vec!["bin", "sh", "AppImage", "*"]
+    }
+}
+
+pub fn pick_engine_executable() -> Option<PathBuf> {
+    FileDialog::new()
+        .set_title("选择 UCI 引擎可执行文件")
+        .add_filter("可执行文件", &executable_filters())
+        .add_filter("所有文件", &["*"])
+        .pick_file()
+}
+
+pub fn pick_record_folder(current: &str) -> Option<PathBuf> {
+    let mut dialog = FileDialog::new().set_title("选择棋谱输出文件夹");
+    let current_path = PathBuf::from(current);
+    if current_path.is_dir() {
+        dialog = dialog.set_directory(&current_path);
+    }
+    dialog.pick_folder()
+}
+
+pub fn pick_record_file() -> Option<PathBuf> {
+    FileDialog::new()
+        .set_title("导入棋谱或局面文件")
+        .add_filter("棋谱 / 局面", &["pgn", "json", "fen", "txt"])
+        .add_filter("所有文件", &["*"])
+        .pick_file()
+}
+
+pub fn pick_record_files() -> Option<Vec<PathBuf>> {
+    FileDialog::new()
+        .set_title("批量导入棋谱或局面文件（可多选）")
+        .add_filter("棋谱 / 局面", &["pgn", "json", "fen", "txt"])
+        .add_filter("所有文件", &["*"])
+        .pick_files()
+}

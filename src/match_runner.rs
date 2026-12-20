@@ -1,0 +1,1836 @@
+//! 通用对战调度器：计时、原生 UCI 后台思考、暂停/继续/停止、裁决、统计与棋谱导出。
+//!
+//! 这个模块只依赖 [`Variant`] trait，不含任何象棋棋盘逻辑。
+
+use crate::config::{EngineConfig, ResolvedConfig};
+use crate::engine::{
+    parse_option_line, parse_search_info, BestMove, EngineInfo, EngineOption, EnginePacket,
+    PacketKind, UciEngine,
+};
+use crate::events::{
+    GameResult, MatchEvent, MatchState, ScheduledSummary, ScoreRow, SearchInfo, TimeControlBrief,
+};
+use crate::schedule::ScheduledGame;
+use crate::variant::{
+    ClockState, Color, EndReason, GameView, RecordMeta, RuleSet, Variant, Verdict,
+};
+use chrono::Local;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::time::{Duration, Instant};
+
+pub const SOFTWARE_NAME: &str = "EnginePK";
+pub const SOFTWARE_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// 引擎计时与管道传输的固定宽限：`go` 到 `bestmove` 经过 JSON/管道与调度器，
+/// 严格卡在 0ms 会把贴近时限返回的合法引擎误判为超时。只在“预算 + 200ms”
+/// 之后仍无 bestmove 才判负；期间返回的着法照常扣除实际用时。
+pub const IO_GRACE_MS: u64 = 200;
+/// 窗口“推测步”最多展示主变的前 12 个半回合，避免一条思考流占满整行。
+pub const MAX_PV_NOTATION: usize = 12;
+
+fn format_grouped_u64(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn nps_for(info: &SearchInfo) -> Option<u64> {
+    info.nps.or_else(|| {
+        let time = info.time_ms.filter(|time| *time > 0)?;
+        let nodes = info.nodes?;
+        Some(nodes.saturating_mul(1000) / time)
+    })
+}
+
+fn humanize_info_string(raw: &str) -> String {
+    let text = raw.strip_prefix("info string ").unwrap_or(raw).trim();
+    if let Some(rest) = text.strip_prefix("Available processors: ") {
+        return format!("可用处理器：{rest}");
+    }
+    if let Some(rest) = text.strip_prefix("Using ") {
+        if rest.contains("thread") {
+            let n = rest
+                .split_whitespace()
+                .next()
+                .unwrap_or(rest)
+                .trim_end_matches(['.', ',']);
+            return format!("搜索线程：{n}");
+        }
+    }
+    if text.starts_with("NNUE evaluation using ") {
+        return "NNUE 评估已加载".to_string();
+    }
+    if text.starts_with("Network replica") {
+        return "NNUE 网络副本已加载".to_string();
+    }
+    if text.is_empty() {
+        "引擎信息".to_string()
+    } else {
+        format!("引擎信息：{text}")
+    }
+}
+
+/// 把一条 UCI info 转成界面/终端直接可读的摘要：NPS + 中文推测步（主变）。
+fn build_thinking_summary(info: Option<&SearchInfo>, pv_notation: &[String], raw: &str) -> String {
+    let Some(info) = info else {
+        return humanize_info_string(raw);
+    };
+    let nps = nps_for(info)
+        .map(format_grouped_u64)
+        .unwrap_or_else(|| "—".to_string());
+    if info.pv.is_empty() {
+        return format!("NPS {nps} · 引擎正在计算…");
+    }
+    if pv_notation.is_empty() {
+        return format!("NPS {nps} · 推测步：—（主变暂不可解析）");
+    }
+    let truncated = info.pv.len() > pv_notation.len();
+    let steps = if truncated {
+        format!("{} …", pv_notation.join(" "))
+    } else {
+        pv_notation.join(" ")
+    };
+    format!("NPS {nps} · 推测步：{steps}")
+}
+
+fn unique_record_path(directory: &Path, stem: &str, extension: &str) -> PathBuf {
+    let mut path = directory.join(format!("{stem}.{extension}"));
+    let mut suffix = 2u32;
+    while path.exists() {
+        path = directory.join(format!("{stem}__{suffix}.{extension}"));
+        suffix += 1;
+    }
+    path
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Control {
+    Pause,
+    Resume,
+    Stop,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MatchSummary {
+    pub total_games: u32,
+    pub finished_games: u32,
+    pub decided: u32,
+    pub draws: u32,
+    pub red_wins: u32,
+    pub black_wins: u32,
+    pub aborted: bool,
+    pub records: Vec<String>,
+    pub scoreboard: Vec<ScoreRow>,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Clone, Debug)]
+struct GameOutcome {
+    result: Option<GameResult>,
+    record_paths: Vec<String>,
+    aborted: bool,
+}
+
+impl GameOutcome {
+    fn aborted() -> Self {
+        Self {
+            result: None,
+            record_paths: Vec::new(),
+            aborted: true,
+        }
+    }
+}
+
+struct ScoreBook {
+    rows: Vec<ScoreRow>,
+    index: HashMap<String, usize>,
+}
+
+impl ScoreBook {
+    fn new(engines: &[&EngineConfig]) -> Self {
+        let mut rows = Vec::with_capacity(engines.len());
+        let mut index = HashMap::new();
+        for (i, engine) in engines.iter().enumerate() {
+            index.insert(engine.id.clone(), i);
+            rows.push(ScoreRow {
+                engine_id: engine.id.clone(),
+                name: engine.name.clone(),
+                games: 0,
+                wins: 0,
+                losses: 0,
+                draws: 0,
+                points: 0.0,
+                red_games: 0,
+                black_games: 0,
+            });
+        }
+        Self { rows, index }
+    }
+
+    fn record(&mut self, game: &ScheduledGame, result: GameResult) {
+        let (Some(&red), Some(&black)) =
+            (self.index.get(&game.red_id), self.index.get(&game.black_id))
+        else {
+            return;
+        };
+        if red == black {
+            return;
+        }
+        for &slot in &[red, black] {
+            self.rows[slot].games += 1;
+        }
+        self.rows[red].red_games += 1;
+        self.rows[black].black_games += 1;
+        match result {
+            GameResult::RedWin => {
+                self.rows[red].wins += 1;
+                self.rows[red].points += 1.0;
+                self.rows[black].losses += 1;
+            }
+            GameResult::BlackWin => {
+                self.rows[black].wins += 1;
+                self.rows[black].points += 1.0;
+                self.rows[red].losses += 1;
+            }
+            GameResult::Draw => {
+                self.rows[red].draws += 1;
+                self.rows[black].draws += 1;
+                self.rows[red].points += 0.5;
+                self.rows[black].points += 0.5;
+            }
+        }
+    }
+}
+
+struct EventBus {
+    rx: Receiver<EnginePacket>,
+    stash: [std::collections::VecDeque<EnginePacket>; 2],
+}
+
+impl EventBus {
+    fn new(rx: Receiver<EnginePacket>) -> Self {
+        Self {
+            rx,
+            stash: [
+                std::collections::VecDeque::new(),
+                std::collections::VecDeque::new(),
+            ],
+        }
+    }
+
+    /// 读取任意引擎的下一包（先取缓存）。
+    fn next_any(&mut self, timeout: Duration) -> Result<EnginePacket, RecvTimeoutError> {
+        for side in [Color::Red, Color::Black] {
+            if let Some(packet) = self.stash[side.index()].pop_front() {
+                return Ok(packet);
+            }
+        }
+        self.rx.recv_timeout(timeout)
+    }
+
+    /// 只等待指定颜色的包；途中收到的另一引擎包暂存，稍后处理。
+    fn recv_for(
+        &mut self,
+        side: Color,
+        timeout: Duration,
+    ) -> Result<EnginePacket, RecvTimeoutError> {
+        if let Some(packet) = self.stash[side.index()].pop_front() {
+            return Ok(packet);
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(RecvTimeoutError::Timeout);
+            }
+            match self.rx.recv_timeout(deadline - now) {
+                Ok(packet) if packet.side == side => return Ok(packet),
+                Ok(packet) => self.stash[packet.side.index()].push_back(packet),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchMode {
+    Idle,
+    Ponder,
+    Active,
+}
+
+#[derive(Debug)]
+enum WaitError {
+    Timeout,
+    Stopped,
+    Closed(Color),
+}
+
+#[derive(Debug)]
+enum InitFailure {
+    Stopped,
+    Failed { side: Color, detail: String },
+}
+
+enum ActiveResult {
+    Best(BestMove),
+    Timeout,
+    Stopped,
+    EngineFailed { side: Color, detail: String },
+}
+
+struct EngineSlot {
+    proc: UciEngine,
+    info: EngineInfo,
+    ponder_capable: bool,
+    ponder_enabled: bool,
+    last_info: Option<SearchInfo>,
+}
+
+struct GameSession<'a, V: Variant> {
+    variant: &'a V,
+    config: &'a ResolvedConfig,
+    game: &'a ScheduledGame,
+    event_tx: &'a Sender<MatchEvent>,
+    control_rx: &'a Receiver<Control>,
+    bus: EventBus,
+    engines: [Option<EngineSlot>; 2],
+    profiles: [EngineConfig; 2],
+    serials: [u64; 2],
+    clocks: [u64; 2],
+    initial_position: V::Position,
+    initial_fen: String,
+    positions: Vec<V::Position>,
+    moves: Vec<V::Move>,
+    move_texts: Vec<String>,
+    search_modes: [SearchMode; 2],
+    pending_ponder_prediction: [Option<String>; 2],
+    pause_requested: bool,
+    paused: bool,
+    stop_announced: bool,
+}
+
+fn find_option<'a>(options: &'a [EngineOption], name: &str) -> Option<&'a EngineOption> {
+    options
+        .iter()
+        .find(|option| option.name.eq_ignore_ascii_case(name))
+}
+
+fn sanitize_component(text: &str) -> String {
+    let mut cleaned: String = text
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        cleaned.push_str("engine");
+    }
+    cleaned.chars().take(64).collect()
+}
+
+impl<'a, V: Variant> GameSession<'a, V> {
+    fn new(
+        variant: &'a V,
+        config: &'a ResolvedConfig,
+        game: &'a ScheduledGame,
+        event_tx: &'a Sender<MatchEvent>,
+        control_rx: &'a Receiver<Control>,
+        packet_rx: Receiver<EnginePacket>,
+        profiles: [EngineConfig; 2],
+        initial_position: V::Position,
+        initial_fen: String,
+        serials: [u64; 2],
+    ) -> Self {
+        let clocks = [config.game.game_time_ms(), config.game.game_time_ms()];
+        Self {
+            variant,
+            config,
+            game,
+            event_tx,
+            control_rx,
+            bus: EventBus::new(packet_rx),
+            engines: [None, None],
+            profiles,
+            serials,
+            clocks,
+            positions: vec![initial_position.clone()],
+            initial_position,
+            initial_fen,
+            moves: Vec::new(),
+            move_texts: Vec::new(),
+            search_modes: [SearchMode::Idle, SearchMode::Idle],
+            pending_ponder_prediction: [None, None],
+            pause_requested: false,
+            paused: false,
+            stop_announced: false,
+        }
+    }
+
+    fn emit(&self, event: MatchEvent) {
+        let _ = self.event_tx.send(event);
+    }
+
+    fn log(&self, level: &str, message: impl Into<String>) {
+        self.emit(MatchEvent::Log {
+            level: level.to_string(),
+            message: message.into(),
+        });
+    }
+
+    fn profile_name(&self, side: Color) -> String {
+        self.profiles[side.index()].name.clone()
+    }
+
+    fn serial_for(&self, side: Color) -> u64 {
+        self.serials[side.index()]
+    }
+
+    fn emit_status(&self, state: MatchState, message: impl Into<String>) {
+        self.emit(MatchEvent::Status {
+            state,
+            game: Some(self.game.number),
+            finished_games: self.game.number.saturating_sub(1),
+            total_games: self.config.game.total_games,
+            message: message.into(),
+        });
+    }
+
+    fn notify_stop(&mut self) {
+        if !self.stop_announced {
+            self.stop_announced = true;
+            self.emit_status(MatchState::Stopping, "收到停止请求，正在结束后台引擎…");
+        }
+    }
+
+    fn abort_outcome(&mut self) -> GameOutcome {
+        self.notify_stop();
+        GameOutcome::aborted()
+    }
+
+    fn send_line(&mut self, side: Color, line: &str) -> Result<(), String> {
+        match self.engines[side.index()].as_mut() {
+            Some(slot) => slot.proc.send(line),
+            None => Err(format!("{}引擎尚未启动", side.label_zh())),
+        }
+    }
+
+    /// 非阻塞处理控制输入。Pause 只设置请求，等当前搜索结束后生效。
+    fn poll_controls(&mut self) -> Option<Control> {
+        let mut stopped = false;
+        loop {
+            match self.control_rx.try_recv() {
+                Ok(Control::Pause) => {
+                    if !self.pause_requested && !self.paused {
+                        self.pause_requested = true;
+                        self.emit_status(
+                            MatchState::Pausing,
+                            "收到暂停请求，将在当前一步结束后暂停",
+                        );
+                    }
+                }
+                Ok(Control::Resume) => {
+                    if self.pause_requested && !self.paused {
+                        self.pause_requested = false;
+                        self.emit_status(MatchState::Running, "已取消暂停，继续对局");
+                    }
+                }
+                Ok(Control::Stop) => {
+                    self.notify_stop();
+                    stopped = true;
+                }
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        stopped.then_some(Control::Stop)
+    }
+
+    /// 真正进入暂停（不启动新搜索、后台思考），直到 Resume 或 Stop。
+    fn enter_pause_if_requested(&mut self) -> Result<(), WaitError> {
+        if !self.pause_requested {
+            return Ok(());
+        }
+        self.pause_requested = false;
+        // 暂停期间不保留任何正在消耗 CPU 的后台思考。先停止并消费旧搜索的
+        // bestmove；恢复后行棋方会从当前局面重新正常搜索。
+        for side in [Color::Red, Color::Black] {
+            if self.search_modes[side.index()] == SearchMode::Ponder {
+                if self.send_line(side, "stop").is_err() {
+                    return Err(WaitError::Closed(side));
+                }
+                match self.wait_stale_bestmove(side) {
+                    Ok(()) => {}
+                    Err(error) => return Err(error),
+                }
+                self.search_modes[side.index()] = SearchMode::Idle;
+                self.pending_ponder_prediction[side.index()] = None;
+            }
+        }
+        self.pause_requested = false;
+        self.paused = true;
+        self.emit_status(MatchState::Paused, "对局已暂停；点“继续”恢复");
+        loop {
+            loop {
+                match self.control_rx.try_recv() {
+                    Ok(Control::Resume) => {
+                        self.paused = false;
+                        self.emit_status(MatchState::Running, "继续对局");
+                        return Ok(());
+                    }
+                    Ok(Control::Stop) => {
+                        self.paused = false;
+                        self.notify_stop();
+                        return Err(WaitError::Stopped);
+                    }
+                    Ok(Control::Pause) => {}
+                    Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+                }
+            }
+            match self.bus.next_any(Duration::from_millis(25)) {
+                Ok(packet) => match packet.kind {
+                    PacketKind::Closed => return Err(WaitError::Closed(packet.side)),
+                    _ => {}
+                },
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(WaitError::Closed(Color::Red)),
+            }
+        }
+    }
+
+    fn wait_uciok(
+        &mut self,
+        side: Color,
+        serial: u64,
+        deadline: Instant,
+        info: &mut EngineInfo,
+    ) -> Result<(), WaitError> {
+        loop {
+            if self.poll_controls().is_some() {
+                return Err(WaitError::Stopped);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(WaitError::Timeout);
+            }
+            let slice = (deadline - now).min(Duration::from_millis(20));
+            match self.bus.recv_for(side, slice) {
+                Ok(packet) if packet.serial == serial => match packet.kind {
+                    PacketKind::Line(line) => {
+                        if let Some(name) = line.strip_prefix("id name ") {
+                            info.name = name.trim().to_string();
+                        } else if let Some(author) = line.strip_prefix("id author ") {
+                            info.author = author.trim().to_string();
+                        } else if let Some(option) = parse_option_line(&line) {
+                            info.options.push(option);
+                        } else if line.trim() == "uciok" {
+                            return Ok(());
+                        }
+                    }
+                    PacketKind::Closed => return Err(WaitError::Closed(side)),
+                    _ => {}
+                },
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(WaitError::Closed(side)),
+            }
+        }
+    }
+
+    fn wait_readyok(
+        &mut self,
+        side: Color,
+        serial: u64,
+        deadline: Instant,
+    ) -> Result<(), WaitError> {
+        loop {
+            if self.poll_controls().is_some() {
+                return Err(WaitError::Stopped);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(WaitError::Timeout);
+            }
+            let slice = (deadline - now).min(Duration::from_millis(20));
+            match self.bus.recv_for(side, slice) {
+                Ok(packet) if packet.serial == serial => match packet.kind {
+                    PacketKind::Line(line) => {
+                        if line.trim() == "readyok" {
+                            return Ok(());
+                        }
+                    }
+                    PacketKind::Stderr(text) => {
+                        if !text.trim().is_empty() {
+                            self.log(
+                                "debug",
+                                format!("[{} stderr] {}", self.profile_name(side), text.trim()),
+                            );
+                        }
+                    }
+                    PacketKind::Closed => return Err(WaitError::Closed(side)),
+                    PacketKind::BestMove(_) => {}
+                },
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(WaitError::Closed(side)),
+            }
+        }
+    }
+
+    fn init_error(&self, side: Color, error: WaitError) -> InitFailure {
+        let name = self.profile_name(side);
+        match error {
+            WaitError::Stopped => InitFailure::Stopped,
+            WaitError::Timeout => InitFailure::Failed {
+                side,
+                detail: format!(
+                    "{}引擎初始化/握手超时（{} 秒）",
+                    name, self.config.game.startup_timeout_sec
+                ),
+            },
+            WaitError::Closed(closed_side) => InitFailure::Failed {
+                side: closed_side,
+                detail: format!(
+                    "{}引擎在初始化时退出",
+                    self.profile_name(closed_side).to_string()
+                ),
+            },
+        }
+    }
+
+    fn initialize_side(
+        &mut self,
+        side: Color,
+        serial: u64,
+        packet_tx: &Sender<EnginePacket>,
+    ) -> Result<(), InitFailure> {
+        let idx = side.index();
+        let profile = self.profiles[idx].clone();
+        let path = PathBuf::from(&profile.path);
+        let mut proc = UciEngine::spawn(side, serial, &path, &profile.args, packet_tx.clone())
+            .map_err(|detail| InitFailure::Failed { side, detail })?;
+        proc.name = profile.name.clone();
+        self.engines[idx] = Some(EngineSlot {
+            proc,
+            info: EngineInfo::default(),
+            ponder_capable: false,
+            ponder_enabled: false,
+            last_info: None,
+        });
+        let deadline = Instant::now() + Duration::from_secs(self.config.game.startup_timeout_sec);
+        self.send_line(side, "uci")
+            .map_err(|detail| InitFailure::Failed { side, detail })?;
+        let mut info = EngineInfo::default();
+        if let Err(error) = self.wait_uciok(side, serial, deadline, &mut info) {
+            return Err(self.init_error(side, error));
+        }
+        if info.name.is_empty() {
+            info.name = profile.name.clone();
+        }
+        if let Some(slot) = self.engines[idx].as_mut() {
+            slot.proc.name = info.name.clone();
+            slot.info = info.clone();
+        }
+        let options = info.options.clone();
+        let mut commands: Vec<(String, Option<String>)> = Vec::new();
+        let mut ponder_capable = false;
+
+        match find_option(&options, "Threads") {
+            Some(option) => {
+                let value = profile.threads.to_string();
+                option
+                    .validate(&value)
+                    .map_err(|detail| InitFailure::Failed { side, detail })?;
+                commands.push((option.name.clone(), Some(value)));
+            }
+            None => self.log(
+                "warn",
+                format!("{} 未声明 Threads 选项，线程数设置不会发送", profile.name),
+            ),
+        }
+        match find_option(&options, "Hash") {
+            Some(option) => {
+                let value = profile.hash_mb.to_string();
+                option
+                    .validate(&value)
+                    .map_err(|detail| InitFailure::Failed { side, detail })?;
+                commands.push((option.name.clone(), Some(value)));
+            }
+            None => self.log(
+                "warn",
+                format!("{} 未声明 Hash 选项，Hash 设置不会发送", profile.name),
+            ),
+        }
+        if let Some(option) = find_option(&options, "Ponder") {
+            ponder_capable = true;
+            commands.push((
+                option.name.clone(),
+                Some(
+                    if self.config.game.ponder {
+                        "true"
+                    } else {
+                        "false"
+                    }
+                    .into(),
+                ),
+            ));
+        } else if self.config.game.ponder {
+            self.log(
+                "warn",
+                format!("{} 未声明 Ponder 选项，后台思考对它不可用", profile.name),
+            );
+        }
+
+        for (name, value) in &profile.custom_options {
+            if name.eq_ignore_ascii_case("Threads")
+                || name.eq_ignore_ascii_case("Hash")
+                || name.eq_ignore_ascii_case("Ponder")
+            {
+                continue;
+            }
+            let Some(option) = find_option(&options, name) else {
+                self.log(
+                    "warn",
+                    format!("{} 没有名为 '{}' 的选项，已跳过", profile.name, name),
+                );
+                continue;
+            };
+            if option.kind == crate::engine::OptionType::Button {
+                commands.push((option.name.clone(), None));
+            } else if let Err(error) = option.validate(value) {
+                self.log(
+                    "warn",
+                    format!("{}：{}，已跳过该自带选项", profile.name, error),
+                );
+            } else {
+                commands.push((option.name.clone(), Some(value.clone())));
+            }
+        }
+
+        for (name, value) in commands {
+            let command = match value {
+                Some(value) => format!("setoption name {name} value {value}"),
+                None => format!("setoption name {name}"),
+            };
+            self.send_line(side, &command)
+                .map_err(|detail| InitFailure::Failed { side, detail })?;
+        }
+        self.send_line(side, "isready")
+            .map_err(|detail| InitFailure::Failed { side, detail })?;
+        if let Err(error) = self.wait_readyok(side, serial, deadline) {
+            return Err(self.init_error(side, error));
+        }
+        self.send_line(side, "ucinewgame")
+            .map_err(|detail| InitFailure::Failed { side, detail })?;
+        self.send_line(side, "isready")
+            .map_err(|detail| InitFailure::Failed { side, detail })?;
+        if let Err(error) = self.wait_readyok(side, serial, deadline) {
+            return Err(self.init_error(side, error));
+        }
+
+        let ponder_enabled = self.config.game.ponder && ponder_capable;
+        if let Some(slot) = self.engines[idx].as_mut() {
+            slot.ponder_capable = ponder_capable;
+            slot.ponder_enabled = ponder_enabled;
+            slot.info = info.clone();
+        }
+        self.emit(MatchEvent::EngineReady {
+            game: self.game.number,
+            side,
+            name: profile.name.clone(),
+            author: info.author.clone(),
+            option_count: info.options.len(),
+            threads: profile.threads,
+            hash_mb: profile.hash_mb,
+            ponder_supported: ponder_capable,
+            ponder_enabled,
+        });
+        self.log(
+            "info",
+            format!(
+                "{}已就绪：{}（{} 个 UCI 选项，Threads={}，Hash={} MB，后台思考{}）",
+                side.label_zh(),
+                profile.name,
+                info.options.len(),
+                profile.threads,
+                profile.hash_mb,
+                if ponder_enabled { "开启" } else { "关闭" }
+            ),
+        );
+        Ok(())
+    }
+
+    fn initialize_engines(&mut self, packet_tx: &Sender<EnginePacket>) -> Result<(), InitFailure> {
+        for side in [Color::Red, Color::Black] {
+            self.initialize_side(side, self.serial_for(side), packet_tx)?;
+            if self.poll_controls().is_some() {
+                return Err(InitFailure::Stopped);
+            }
+        }
+        Ok(())
+    }
+
+    fn shutdown_engines(&mut self) {
+        for slot in &mut self.engines {
+            if let Some(slot) = slot.as_mut() {
+                slot.proc.shutdown();
+            }
+        }
+    }
+
+    fn engine_position_command(&self, extra: &[String]) -> String {
+        let mut moves = self.move_texts.clone();
+        moves.extend(extra.iter().cloned());
+        self.variant
+            .engine_position_command(self.config.game.initial_fen.as_deref(), &moves)
+    }
+
+    fn go_command(&self, ponder: bool) -> String {
+        ClockState {
+            remaining_ms: self.clocks,
+            increment_ms: self.config.game.increment_ms(),
+            move_time_ms: self.config.game.move_time_ms(),
+        }
+        .go_command(ponder)
+    }
+
+    fn start_search(
+        &mut self,
+        side: Color,
+        serial: u64,
+        ponder: bool,
+        extra: &[String],
+    ) -> Result<(), String> {
+        let _ = serial;
+        let position = self.engine_position_command(extra);
+        let go = self.go_command(ponder);
+        self.search_modes[side.index()] = if ponder {
+            SearchMode::Ponder
+        } else {
+            SearchMode::Active
+        };
+        if let Err(error) = self
+            .send_line(side, &position)
+            .and_then(|_| self.send_line(side, &go))
+        {
+            self.search_modes[side.index()] = SearchMode::Idle;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// 处理一行 UCI 输出。info 行同时更新结构化摘要并发出 Thinking 事件。
+    fn handle_engine_line(&mut self, side: Color, serial: u64, line: String) {
+        if serial != self.serial_for(side) {
+            return;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if trimmed.starts_with("info") {
+            let info = parse_search_info(trimmed);
+            let idx = side.index();
+            let pv_notation = match info.as_ref() {
+                Some(parsed) if !parsed.pv.is_empty() => {
+                    // 前台搜索从当前局面演示主变；后台思考的输入局面是“当前局面
+                    // + 已发送给引擎的预测应着”，需要先走这步预测再翻译主变。
+                    let search_position = if self.search_modes[idx] == SearchMode::Ponder {
+                        let hypothetical =
+                            self.pending_ponder_prediction[idx]
+                                .as_deref()
+                                .and_then(|predicted| {
+                                    let current = self.positions.last()?;
+                                    let mv = self.variant.parse_move(current, predicted).ok()?;
+                                    self.variant.apply_move(current, &mv).ok()
+                                });
+                        hypothetical
+                            .map(|applied| applied.position)
+                            .unwrap_or_else(|| {
+                                self.positions.last().expect("至少存在初始局面").clone()
+                            })
+                    } else {
+                        self.positions.last().expect("至少存在初始局面").clone()
+                    };
+                    let mut notation = self.variant.pv_notation(&search_position, &parsed.pv);
+                    notation.truncate(MAX_PV_NOTATION);
+                    notation
+                }
+                _ => Vec::new(),
+            };
+            let summary = build_thinking_summary(info.as_ref(), &pv_notation, trimmed);
+            if let Some(parsed) = info.as_ref() {
+                if let Some(slot) = self.engines[idx].as_mut() {
+                    slot.last_info = Some(parsed.clone());
+                }
+            }
+            let pondering = self.search_modes[idx] != SearchMode::Active;
+            self.emit(MatchEvent::Thinking {
+                game: self.game.number,
+                side,
+                name: self.profile_name(side),
+                ply: self.moves.len() as u32 + 1,
+                pondering,
+                final_info: false,
+                raw: line,
+                summary,
+                pv_notation,
+                info,
+            });
+        } else if trimmed != "readyok" && trimmed != "uciok" {
+            self.log(
+                "debug",
+                format!("[{}] {}", self.profile_name(side), trimmed),
+            );
+        }
+    }
+
+    fn handle_packet_in_active(&mut self, packet: EnginePacket) -> Option<ActiveResult> {
+        let idx = packet.side.index();
+        if packet.serial != self.serials[idx] {
+            return None;
+        }
+        match packet.kind {
+            PacketKind::Line(line) => {
+                self.handle_engine_line(packet.side, packet.serial, line);
+                None
+            }
+            PacketKind::Stderr(text) => {
+                if !text.trim().is_empty() {
+                    self.log(
+                        "debug",
+                        format!(
+                            "[{} stderr] {}",
+                            self.profile_name(packet.side),
+                            text.trim()
+                        ),
+                    );
+                }
+                None
+            }
+            PacketKind::BestMove(best) => Some(ActiveResult::Best(best)),
+            PacketKind::Closed => Some(ActiveResult::EngineFailed {
+                side: packet.side,
+                detail: format!("{}引擎进程意外退出", self.profile_name(packet.side)),
+            }),
+        }
+    }
+
+    /// 等待当前行棋方的 `bestmove`；期间转发双方思考流并处理 Pause/Stop。
+    fn wait_active(
+        &mut self,
+        active_side: Color,
+        turn_start: Instant,
+        budget_ms: u64,
+    ) -> ActiveResult {
+        let deadline = turn_start + Duration::from_millis(budget_ms.saturating_add(IO_GRACE_MS));
+        loop {
+            if self.poll_controls().is_some() {
+                return ActiveResult::Stopped;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let slice = remaining.min(Duration::from_millis(15));
+            match self.bus.next_any(slice) {
+                Ok(packet) => {
+                    if packet.kind_is_bestmove() && packet.side != active_side {
+                        // 非行棋方不应在此时完成搜索。只有当前方的是有效着。
+                        self.log(
+                            "debug",
+                            format!(
+                                "忽略 {} 在非行棋时返回的 bestmove",
+                                self.profile_name(packet.side)
+                            ),
+                        );
+                        continue;
+                    }
+                    if let Some(result) = self.handle_packet_in_active(packet) {
+                        return result;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if Instant::now() >= deadline {
+                        return ActiveResult::Timeout;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return ActiveResult::EngineFailed {
+                        side: active_side,
+                        detail: "引擎输出通道已关闭".into(),
+                    };
+                }
+            }
+        }
+    }
+
+    /// 后台思考预测错误时发送 stop，并等待旧搜索的 bestmove 被消费掉。
+    fn wait_stale_bestmove(&mut self, side: Color) -> Result<(), WaitError> {
+        let serial = self.serial_for(side);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if self.poll_controls().is_some() {
+                return Err(WaitError::Stopped);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(WaitError::Timeout);
+            }
+            let slice = (deadline - now).min(Duration::from_millis(15));
+            match self.bus.recv_for(side, slice) {
+                Ok(packet) => {
+                    if packet.serial != serial {
+                        continue;
+                    }
+                    match packet.kind {
+                        PacketKind::Line(line) => self.handle_engine_line(side, serial, line),
+                        PacketKind::BestMove(_) => {
+                            self.search_modes[side.index()] = SearchMode::Idle;
+                            return Ok(());
+                        }
+                        PacketKind::Closed => return Err(WaitError::Closed(side)),
+                        PacketKind::Stderr(text) => {
+                            if !text.trim().is_empty() {
+                                self.log(
+                                    "debug",
+                                    format!("[{} stderr] {}", self.profile_name(side), text.trim()),
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(WaitError::Closed(side)),
+            }
+        }
+    }
+
+    fn maybe_start_ponder(&mut self, side: Color, predicted: &Option<String>) {
+        if !self.config.game.ponder {
+            return;
+        }
+        let enabled = self.engines[side.index()]
+            .as_ref()
+            .map(|slot| slot.ponder_enabled)
+            .unwrap_or(false);
+        if !enabled {
+            return;
+        }
+        let Some(prediction) = predicted.as_deref() else {
+            self.log(
+                "debug",
+                format!(
+                    "{}的 bestmove 未附带 ponder，本步不后台思考",
+                    self.profile_name(side)
+                ),
+            );
+            return;
+        };
+        let current = self.positions.last().expect("至少存在初始局面");
+        match self.variant.parse_move(current, prediction) {
+            Ok(parsed) => {
+                let normalized = self.variant.move_text(current, &parsed);
+                self.pending_ponder_prediction[side.index()] = Some(normalized.clone());
+                if let Err(error) =
+                    self.start_search(side, self.serial_for(side), true, &[normalized])
+                {
+                    self.log(
+                        "warn",
+                        format!("{}无法启动后台思考：{error}", self.profile_name(side)),
+                    );
+                }
+            }
+            Err(error) => {
+                self.log(
+                    "debug",
+                    format!(
+                        "{}预测的对手着法 '{}' 不合法，跳过后台思考：{}",
+                        self.profile_name(side),
+                        prediction,
+                        error.lines().next().unwrap_or("")
+                    ),
+                );
+            }
+        }
+    }
+
+    fn time_forfeit_detail(
+        &self,
+        remaining_before: u64,
+        budget: u64,
+        move_limit: Option<u64>,
+    ) -> String {
+        if let Some(limit) = move_limit {
+            if budget == limit && limit <= remaining_before {
+                return format!(
+                    "步时超时：本步上限 {} ms（已含 {} ms 通信宽限）",
+                    limit, IO_GRACE_MS
+                );
+            }
+        }
+        format!(
+            "局时超时：出手前剩余 {} ms（已含 {} ms 通信宽限）",
+            remaining_before, IO_GRACE_MS
+        )
+    }
+
+    fn finish_complete(
+        &mut self,
+        result: GameResult,
+        reason: EndReason,
+        detail: String,
+    ) -> GameOutcome {
+        let (record_paths, record_dir) =
+            if result == GameResult::Draw && !self.config.game.record_draws {
+                (Vec::new(), None)
+            } else {
+                self.write_records(result, reason, &detail)
+            };
+        self.emit(MatchEvent::GameEnd {
+            game: self.game.number,
+            result,
+            winner: result.winner(),
+            reason,
+            reason_label: reason.label_zh().to_string(),
+            detail: detail.clone(),
+            plies: self.moves.len() as u32,
+            record_paths: record_paths.clone(),
+            record_dir,
+            remaining_ms: self.clocks,
+        });
+        GameOutcome {
+            result: Some(result),
+            record_paths,
+            aborted: false,
+        }
+    }
+
+    fn finish_forfeit(&mut self, loser: Color, reason: EndReason, detail: String) -> GameOutcome {
+        let winner = loser.opposite();
+        let result = if winner == Color::Red {
+            GameResult::RedWin
+        } else {
+            GameResult::BlackWin
+        };
+        let full_detail = format!("{}判负：{}", self.profile_name(loser), detail);
+        self.finish_complete(result, reason, full_detail)
+    }
+
+    fn finish_verdict(&mut self, verdict: Verdict) -> GameOutcome {
+        let winner = verdict.winner();
+        let result = match winner {
+            Some(Color::Red) => GameResult::RedWin,
+            Some(Color::Black) => GameResult::BlackWin,
+            None => GameResult::Draw,
+        };
+        let reason = verdict.reason();
+        let rule = self.config.game.rule;
+        let detail = match reason {
+            EndReason::Checkmate => format!(
+                "{}将死{}",
+                winner.map(Color::label_zh).unwrap_or(""),
+                winner.map(|w| w.opposite().label_zh()).unwrap_or("")
+            ),
+            EndReason::Stalemate => format!(
+                "{}无合法着法，困毙",
+                self.variant
+                    .side_to_move(self.positions.last().expect("残局存在"))
+                    .label_zh()
+            ),
+            EndReason::PerpetualCheck => format!(
+                "{}长将，按{}判负",
+                winner.map(|w| w.opposite().label_zh()).unwrap_or(""),
+                rule.label_zh()
+            ),
+            EndReason::PerpetualChase => format!(
+                "{}长捉，按{}判负",
+                winner.map(|w| w.opposite().label_zh()).unwrap_or(""),
+                rule.label_zh()
+            ),
+            EndReason::ThreefoldRepetition => {
+                format!("同一局面第三次出现，循环裁决为和（{}）", rule.label_zh())
+            }
+            EndReason::FivefoldRepetition => {
+                "同一非将非捉局面第五次出现，按天天象棋规则判和".into()
+            }
+            EndReason::RepetitionDraw => "双方均达到天天象棋规则的循环上限或责任相当，判和".into(),
+            EndReason::SixtyMoveRule => {
+                "连续 60 回合无吃子（每方超过 10 次的将军及对应应将不计）".into()
+            }
+            EndReason::TianTianMoveLimit => {
+                "总步数达到 400 步（200 回合），按天天象棋规则判和".into()
+            }
+            EndReason::InsufficientMaterial => "双方均无车、马、炮、兵，无法将死对手".into(),
+            EndReason::MoveLimit => format!("达到安全步数上限 {}", self.config.game.max_plies),
+            _ => reason.label_zh().to_string(),
+        };
+        self.finish_complete(result, reason, detail)
+    }
+
+    fn finish_special_draw(&mut self, reason: EndReason, detail: String) -> GameOutcome {
+        self.finish_complete(GameResult::Draw, reason, detail)
+    }
+
+    /// 按配置写出全部选定格式，返回实际写出的文件列表与所在目录。
+    /// 红胜、黑胜、和棋分别写入用户配置的独立文件夹。
+    fn write_records(
+        &self,
+        result: GameResult,
+        reason: EndReason,
+        detail: &str,
+    ) -> (Vec<String>, Option<String>) {
+        let directory = match result {
+            GameResult::RedWin => self.config.record_dirs.red_win.clone(),
+            GameResult::BlackWin => self.config.record_dirs.black_win.clone(),
+            GameResult::Draw => self.config.record_dirs.draw.clone(),
+        };
+        if let Err(error) = fs::create_dir_all(&directory) {
+            self.log(
+                "error",
+                format!("无法创建棋谱目录 {}：{error}", directory.display()),
+            );
+            return (Vec::new(), None);
+        }
+        let now = Local::now();
+        let result_part = result.pgn().replace('/', "-");
+        let stem = format!(
+            "{}_{}_g{:03}_{}_vs_{}_{}",
+            now.format("%Y%m%d-%H%M%S"),
+            sanitize_component(&self.config.variant),
+            self.game.number,
+            sanitize_component(&self.game.red_id),
+            sanitize_component(&self.game.black_id),
+            result_part
+        );
+        let move_limit = self.config.game.move_time_sec;
+        let time_control = format!(
+            "{}s+{}s/move; move_time={}; ponder={}",
+            self.config.game.game_time_sec,
+            self.config.game.increment_sec,
+            if move_limit == 0 {
+                "unlimited".to_string()
+            } else {
+                format!("{move_limit}s")
+            },
+            if self.config.game.ponder { "on" } else { "off" }
+        );
+        let meta = RecordMeta {
+            event: "机斗引擎对战".into(),
+            site: "本地 · 机斗".into(),
+            date: now.format("%Y.%m.%d").to_string(),
+            round: self.game.round,
+            game_number: self.game.number,
+            red: self.profiles[Color::Red.index()].name.clone(),
+            black: self.profiles[Color::Black.index()].name.clone(),
+            result: result.pgn().to_string(),
+            termination: reason.label_zh().to_string(),
+            termination_code: reason.code().to_string(),
+            detail: detail.to_string(),
+            rule: format!(
+                "{} ({})",
+                self.config.game.rule.label_zh(),
+                self.config.game.rule.code()
+            ),
+            initial_fen: self.initial_fen.clone(),
+            time_control,
+            red_time_ms: self.clocks[0],
+            black_time_ms: self.clocks[1],
+            event_software: format!("{SOFTWARE_NAME} {SOFTWARE_VERSION} · enginepk"),
+        };
+        let mut written = Vec::new();
+        for format in &self.config.game.record_formats {
+            let path = unique_record_path(&directory, &stem, format.extension());
+            let view = GameView {
+                initial: &self.initial_position,
+                positions: &self.positions,
+                moves: &self.moves,
+            };
+            let text = self.variant.render_record(*format, &meta, view);
+            match fs::write(&path, text) {
+                Ok(()) => written.push(path.to_string_lossy().into_owned()),
+                Err(error) => {
+                    self.log("error", format!("棋谱写入失败 {}：{error}", path.display()));
+                }
+            }
+        }
+        let record_dir = written
+            .first()
+            .and_then(|path| Path::new(path).parent())
+            .map(|path| path.to_string_lossy().into_owned());
+        (written, record_dir)
+    }
+
+    fn game_outcome_from_wait_error(&mut self, side: Color, error: WaitError) -> GameOutcome {
+        match error {
+            WaitError::Stopped => self.abort_outcome(),
+            WaitError::Closed(closed_side) => self.finish_forfeit(
+                closed_side,
+                EndReason::EngineError,
+                format!("{}引擎进程意外退出", self.profile_name(closed_side)),
+            ),
+            WaitError::Timeout => self.finish_forfeit(
+                side,
+                EndReason::EngineError,
+                format!("{}停止后台思考超时", self.profile_name(side)),
+            ),
+        }
+    }
+
+    fn play(&mut self) -> GameOutcome {
+        self.emit_status(MatchState::Running, "双方引擎已就绪，开始对局");
+        loop {
+            if self.poll_controls().is_some() {
+                return self.abort_outcome();
+            }
+            if let Err(error) = self.enter_pause_if_requested() {
+                return match error {
+                    WaitError::Timeout => self.finish_forfeit(
+                        Color::Red,
+                        EndReason::EngineError,
+                        "暂停等待异常".into(),
+                    ),
+                    other => self.game_outcome_from_wait_error(Color::Red, other),
+                };
+            }
+            if self.poll_controls().is_some() {
+                return self.abort_outcome();
+            }
+
+            // 自定义起始局面若已经终局（残局/将死测试），不必再让引擎搜索。
+            let opening_view = GameView {
+                initial: &self.initial_position,
+                positions: &self.positions,
+                moves: &self.moves,
+            };
+            if let Some(verdict) = self.variant.judge(opening_view, self.config.game.rule) {
+                return self.finish_verdict(verdict);
+            }
+
+            let side = self
+                .variant
+                .side_to_move(self.positions.last().expect("存在局面"));
+            let idx = side.index();
+            let serial = self.serial_for(side);
+            let last_move_text = self.move_texts.last().cloned();
+            let mut by_ponderhit = false;
+            let mut turn_start = Instant::now();
+
+            if self.search_modes[idx] == SearchMode::Ponder {
+                let prediction = self.pending_ponder_prediction[idx].take();
+                if prediction.as_deref() == last_move_text.as_deref() {
+                    let time_before_send = Instant::now();
+                    if let Err(error) = self.send_line(side, "ponderhit") {
+                        return self.finish_forfeit(
+                            side,
+                            EndReason::EngineError,
+                            format!("发送 ponderhit 失败：{error}"),
+                        );
+                    }
+                    self.search_modes[idx] = SearchMode::Active;
+                    by_ponderhit = true;
+                    turn_start = time_before_send;
+                } else {
+                    if let Err(error) = self.send_line(side, "stop") {
+                        return self.finish_forfeit(
+                            side,
+                            EndReason::EngineError,
+                            format!("停止错误预测的后台思考失败：{error}"),
+                        );
+                    }
+                    match self.wait_stale_bestmove(side) {
+                        Ok(()) => {}
+                        Err(error) => return self.game_outcome_from_wait_error(side, error),
+                    }
+                    self.search_modes[idx] = SearchMode::Idle;
+                    if let Err(error) = self.enter_pause_if_requested() {
+                        return match error {
+                            WaitError::Timeout => self.finish_forfeit(
+                                side,
+                                EndReason::EngineError,
+                                "暂停等待异常".into(),
+                            ),
+                            other => self.game_outcome_from_wait_error(side, other),
+                        };
+                    }
+                }
+            }
+
+            if !by_ponderhit {
+                turn_start = Instant::now();
+                if let Err(error) = self.start_search(side, serial, false, &[]) {
+                    return self.finish_forfeit(
+                        side,
+                        EndReason::EngineError,
+                        format!("发送 go 失败：{error}"),
+                    );
+                }
+            }
+
+            let remaining_before = self.clocks[idx];
+            let move_limit = self.config.game.move_time_ms();
+            let budget = match move_limit {
+                Some(limit) => remaining_before.min(limit),
+                None => remaining_before,
+            };
+            let ply = self.moves.len() as u32 + 1;
+            let move_number = ply.div_ceil(2);
+            self.emit(MatchEvent::TurnStart {
+                game: self.game.number,
+                ply,
+                move_number,
+                side,
+                remaining_ms: remaining_before,
+                move_time_ms: move_limit,
+                budget_ms: budget,
+                ponderhit: by_ponderhit,
+            });
+            if budget == 0 {
+                let _ = self.send_line(side, "stop");
+                let detail = format!("{}局时已用尽", self.profile_name(side));
+                return self.finish_forfeit(side, EndReason::TimeForfeit, detail);
+            }
+
+            match self.wait_active(side, turn_start, budget) {
+                ActiveResult::Stopped => return self.abort_outcome(),
+                ActiveResult::EngineFailed {
+                    side: failed,
+                    detail,
+                } => {
+                    return self.finish_forfeit(failed, EndReason::EngineError, detail);
+                }
+                ActiveResult::Timeout => {
+                    let _ = self.send_line(side, "stop");
+                    let detail = self.time_forfeit_detail(remaining_before, budget, move_limit);
+                    return self.finish_forfeit(side, EndReason::TimeForfeit, detail);
+                }
+                ActiveResult::Best(best) => {
+                    let elapsed_ms = turn_start.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    if elapsed_ms > budget.saturating_add(IO_GRACE_MS) {
+                        let _ = self.send_line(side, "stop");
+                        let detail = self.time_forfeit_detail(remaining_before, budget, move_limit);
+                        return self.finish_forfeit(side, EndReason::TimeForfeit, detail);
+                    }
+                    let raw_move = best.mv.clone().unwrap_or_default();
+                    let current = self.positions.last().expect("局面存在");
+                    let parsed = match self.variant.parse_move(current, &raw_move) {
+                        Ok(mv) => mv,
+                        Err(error) => {
+                            let name = self.profile_name(side);
+                            return self.finish_forfeit(
+                                side,
+                                EndReason::IllegalMove,
+                                format!(
+                                    "{}返回非法着法 '{}'（{}）",
+                                    name,
+                                    raw_move,
+                                    error.lines().next().unwrap_or("无法解析")
+                                ),
+                            );
+                        }
+                    };
+                    let applied = match self.variant.apply_move(current, &parsed) {
+                        Ok(applied) => applied,
+                        Err(error) => {
+                            return self.finish_forfeit(
+                                side,
+                                EndReason::IllegalMove,
+                                format!("应用着法失败：{error}"),
+                            );
+                        }
+                    };
+                    let move_text = self.variant.move_text(current, &parsed);
+                    // 只在“预算 + 通信宽限”内接收；实际用时照常扣除，但不扣成负数。
+                    let charged_ms = elapsed_ms.min(remaining_before);
+                    let new_remaining = remaining_before
+                        .saturating_sub(charged_ms)
+                        .saturating_add(self.config.game.increment_ms());
+                    self.clocks[idx] = new_remaining;
+                    self.positions.push(applied.position);
+                    self.moves.push(parsed);
+                    self.move_texts.push(move_text.clone());
+                    self.search_modes[idx] = SearchMode::Idle;
+                    let new_fen = self
+                        .variant
+                        .position_fen(self.positions.last().expect("新局存在"));
+                    self.emit(MatchEvent::MovePlayed {
+                        game: self.game.number,
+                        ply,
+                        move_number,
+                        side,
+                        uci: move_text,
+                        notation: applied.notation.clone(),
+                        fen: new_fen,
+                        remaining_ms: new_remaining,
+                        elapsed_ms,
+                        captured: applied.captured,
+                        check: applied.gives_check,
+                        by_ponderhit,
+                    });
+
+                    let view = GameView {
+                        initial: &self.initial_position,
+                        positions: &self.positions,
+                        moves: &self.moves,
+                    };
+                    if let Some(verdict) = self.variant.judge(view, self.config.game.rule) {
+                        return self.finish_verdict(verdict);
+                    }
+                    if self.moves.len() as u32 >= self.config.game.max_plies {
+                        return self.finish_special_draw(
+                            EndReason::MoveLimit,
+                            format!("达到安全步数上限 {}", self.config.game.max_plies),
+                        );
+                    }
+
+                    if self.poll_controls().is_some() {
+                        return self.abort_outcome();
+                    }
+                    if let Err(error) = self.enter_pause_if_requested() {
+                        return match error {
+                            WaitError::Timeout => self.finish_forfeit(
+                                side,
+                                EndReason::EngineError,
+                                "暂停等待异常".into(),
+                            ),
+                            other => self.game_outcome_from_wait_error(side, other),
+                        };
+                    }
+                    if self.poll_controls().is_some() {
+                        return self.abort_outcome();
+                    }
+                    self.maybe_start_ponder(side, &best.ponder);
+                }
+            }
+        }
+    }
+}
+
+impl EnginePacket {
+    fn kind_is_bestmove(&self) -> bool {
+        matches!(self.kind, PacketKind::BestMove(_))
+    }
+}
+
+fn play_one_game<V: Variant>(
+    variant: &V,
+    config: &ResolvedConfig,
+    game: &ScheduledGame,
+    event_tx: &Sender<MatchEvent>,
+    control_rx: &Receiver<Control>,
+    initial_position: V::Position,
+    initial_fen: String,
+) -> GameOutcome {
+    let Some(red_profile) = config.engine(&game.red_id).cloned() else {
+        return GameOutcome {
+            result: None,
+            record_paths: Vec::new(),
+            aborted: false,
+        };
+    };
+    let Some(black_profile) = config.engine(&game.black_id).cloned() else {
+        return GameOutcome {
+            result: None,
+            record_paths: Vec::new(),
+            aborted: false,
+        };
+    };
+    let (packet_tx, packet_rx) = mpsc::channel();
+    let base_serial = (game.number as u64 + 1) << 8;
+    let serials = [base_serial | 1, base_serial | 2];
+    let mut session = GameSession::new(
+        variant,
+        config,
+        game,
+        event_tx,
+        control_rx,
+        packet_rx,
+        [red_profile, black_profile],
+        initial_position,
+        initial_fen,
+        serials,
+    );
+    if let Err(failure) = session.initialize_engines(&packet_tx) {
+        drop(packet_tx);
+        let outcome = match failure {
+            InitFailure::Stopped => session.abort_outcome(),
+            InitFailure::Failed { side, detail } => {
+                session.log("error", detail.clone());
+                session.finish_forfeit(side, EndReason::EngineError, detail)
+            }
+        };
+        session.shutdown_engines();
+        return outcome;
+    }
+    drop(packet_tx);
+    let outcome = session.play();
+    session.shutdown_engines();
+    outcome
+}
+
+fn emit_between_games_status(
+    event_tx: &Sender<MatchEvent>,
+    state: MatchState,
+    game: Option<u32>,
+    finished_games: u32,
+    total_games: u32,
+    message: &str,
+) {
+    let _ = event_tx.send(MatchEvent::Status {
+        state,
+        game,
+        finished_games,
+        total_games,
+        message: message.to_string(),
+    });
+}
+
+/// 在下一盘开始前消费控制消息；Pause 会停在这里直到 Resume/Stop。
+fn gate_between_games(
+    event_tx: &Sender<MatchEvent>,
+    control_rx: &Receiver<Control>,
+    next_game: u32,
+    finished_games: u32,
+    total_games: u32,
+) -> bool {
+    let mut paused = false;
+    loop {
+        loop {
+            match control_rx.try_recv() {
+                Ok(Control::Pause) => {
+                    if !paused {
+                        paused = true;
+                        emit_between_games_status(
+                            event_tx,
+                            MatchState::Paused,
+                            Some(next_game),
+                            finished_games,
+                            total_games,
+                            "对局已暂停；点“继续”开始下一盘",
+                        );
+                    }
+                }
+                Ok(Control::Resume) => {
+                    if paused {
+                        paused = false;
+                        emit_between_games_status(
+                            event_tx,
+                            MatchState::Running,
+                            Some(next_game),
+                            finished_games,
+                            total_games,
+                            "继续对局",
+                        );
+                    }
+                }
+                Ok(Control::Stop) => return true,
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        if !paused {
+            return false;
+        }
+        match control_rx.recv() {
+            Ok(Control::Resume) => {
+                paused = false;
+                emit_between_games_status(
+                    event_tx,
+                    MatchState::Running,
+                    Some(next_game),
+                    finished_games,
+                    total_games,
+                    "继续对局",
+                );
+            }
+            Ok(Control::Stop) => return true,
+            Ok(Control::Pause) => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+/// 运行一场（总盘数为 N 的）对战。`event_tx` 输出稳定 JSONL 事件，`control_rx` 接收暂停/继续/停止。
+pub fn run_match<V: Variant>(
+    variant: &V,
+    config: &ResolvedConfig,
+    event_tx: Sender<MatchEvent>,
+    control_rx: Receiver<Control>,
+) -> Result<MatchSummary, String> {
+    if config.variant != variant.id() {
+        return Err(format!(
+            "配置棋种 '{}' 与运行器棋种 '{}' 不一致",
+            config.variant,
+            variant.id()
+        ));
+    }
+    let schedule = config.schedule()?;
+    let selected_engines = config.selected_engines();
+    if selected_engines.len() < 2 {
+        return Err("至少选择两个引擎才能开始对战".into());
+    }
+    let initial_position = match config.game.initial_fen.as_deref() {
+        Some(fen) => variant.parse_fen(fen)?,
+        None => variant.initial_position(),
+    };
+    let initial_fen = variant.position_fen(&initial_position);
+    let started = Instant::now();
+    let total_games = config.game.total_games;
+    let schedule_summary: Vec<ScheduledSummary> = schedule
+        .iter()
+        .map(|game| ScheduledSummary {
+            game: game.number,
+            round: game.round,
+            red: config
+                .engine(&game.red_id)
+                .map(|e| e.name.clone())
+                .unwrap_or_default(),
+            black: config
+                .engine(&game.black_id)
+                .map(|e| e.name.clone())
+                .unwrap_or_default(),
+        })
+        .collect();
+    let time_control = TimeControlBrief {
+        game_time_ms: config.game.game_time_ms(),
+        increment_ms: config.game.increment_ms(),
+        move_time_ms: config.game.move_time_ms(),
+        ponder: config.game.ponder,
+    };
+    let _ = event_tx.send(MatchEvent::MatchStart {
+        software: SOFTWARE_NAME.to_string(),
+        version: SOFTWARE_VERSION.to_string(),
+        variant: variant.id().to_string(),
+        rule: config.game.rule,
+        total_games,
+        time_control: time_control.clone(),
+        engines: selected_engines.iter().map(|e| e.brief()).collect(),
+        schedule: schedule_summary,
+    });
+    emit_between_games_status(
+        &event_tx,
+        MatchState::Initializing,
+        Some(1),
+        0,
+        total_games,
+        "正在准备引擎…",
+    );
+
+    let mut scorebook = ScoreBook::new(&selected_engines);
+    let mut summary = MatchSummary {
+        total_games,
+        ..Default::default()
+    };
+    let mut finished_games = 0u32;
+    let mut aborted = false;
+
+    for game in &schedule {
+        if gate_between_games(
+            &event_tx,
+            &control_rx,
+            game.number,
+            finished_games,
+            total_games,
+        ) {
+            aborted = true;
+            break;
+        }
+        let red = config.engine(&game.red_id).expect("schedule 已校验");
+        let black = config.engine(&game.black_id).expect("schedule 已校验");
+        let _ = event_tx.send(MatchEvent::GameStart {
+            game: game.number,
+            total_games,
+            round: game.round,
+            red: red.brief(),
+            black: black.brief(),
+            rule: config.game.rule,
+            initial_fen: initial_fen.clone(),
+            time_control,
+        });
+        let outcome = play_one_game(
+            variant,
+            config,
+            game,
+            &event_tx,
+            &control_rx,
+            initial_position.clone(),
+            initial_fen.clone(),
+        );
+        if outcome.aborted {
+            aborted = true;
+            break;
+        }
+        if let Some(result) = outcome.result {
+            finished_games += 1;
+            summary.decided += u32::from(result != GameResult::Draw);
+            summary.draws += u32::from(result == GameResult::Draw);
+            summary.red_wins += u32::from(result == GameResult::RedWin);
+            summary.black_wins += u32::from(result == GameResult::BlackWin);
+            scorebook.record(game, result);
+            summary.records.extend(outcome.record_paths);
+            let _ = event_tx.send(MatchEvent::Progress {
+                finished_games,
+                total_games,
+                decided: summary.decided,
+                draws: summary.draws,
+                red_wins: summary.red_wins,
+                black_wins: summary.black_wins,
+                scoreboard: scorebook.rows.clone(),
+            });
+        }
+    }
+
+    summary.finished_games = finished_games;
+    summary.aborted = aborted;
+    summary.scoreboard = scorebook.rows;
+    summary.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    if aborted {
+        let _ = event_tx.send(MatchEvent::Status {
+            state: MatchState::Stopping,
+            game: None,
+            finished_games,
+            total_games,
+            message: "对战已停止".into(),
+        });
+    } else {
+        let _ = event_tx.send(MatchEvent::Status {
+            state: MatchState::Finished,
+            game: None,
+            finished_games,
+            total_games,
+            message: format!(
+                "全部 {} 盘结束：{} 盘分胜负，{} 盘和棋",
+                finished_games, summary.decided, summary.draws
+            ),
+        });
+    }
+    let _ = event_tx.send(MatchEvent::MatchEnd {
+        total_games,
+        finished_games,
+        decided: summary.decided,
+        draws: summary.draws,
+        red_wins: summary.red_wins,
+        black_wins: summary.black_wins,
+        aborted,
+        records: summary.records.clone(),
+        scoreboard: summary.scoreboard.clone(),
+        elapsed_ms: summary.elapsed_ms,
+    });
+    Ok(summary)
+}
+
+/// 把规则层 `Verdict` 的 reason 当作平局原因时的辅助判断。
+#[allow(dead_code)]
+pub fn rule_reason_is_draw(reason: EndReason) -> bool {
+    reason.is_draw()
+}
+
+#[allow(dead_code)]
+fn _assert_rule_copy(_: RuleSet) {}

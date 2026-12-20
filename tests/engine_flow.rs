@@ -1,0 +1,918 @@
+//! 端到端测试：通过真实 CLI 子进程启动内置 UCI 模拟引擎，覆盖调度、计时、
+//! Ponder、多种棋规终局、思考摘要、多格式棋谱分类归档与异常判负。
+
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant};
+
+static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+
+fn temp_case(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "enginepk-flow-{}-{}-{}",
+        std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        name
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn cli_exe() -> &'static str {
+    env!("CARGO_BIN_EXE_enginepk")
+}
+
+fn mock_engine(id: &str, name: &str, args: &[&str]) -> Value {
+    json!({
+        "id": id,
+        "name": name,
+        "path": cli_exe(),
+        "args": std::iter::once("mock-uci").chain(args.iter().copied()).collect::<Vec<_>>(),
+        "threads": 1,
+        "hash_mb": 16
+    })
+}
+
+fn base_config(dir: &Path, engines: Vec<Value>, selected: &[&str], game: Value) -> Value {
+    let mut game = game;
+    let defaults = json!({
+        "total_games": 1,
+        "rule": "chinese",
+        "game_time_sec": 30,
+        "increment_sec": 0,
+        "move_time_sec": 0,
+        "ponder": false,
+        "startup_timeout_sec": 10,
+        "max_plies": 100,
+        "record_formats": ["pgn", "txt", "json"],
+        "record_draws": true,
+        "record_dirs": {
+            "red_win": "records/red_win",
+            "black_win": "records/black_win",
+            "draw": "records/draw"
+        }
+    });
+    if let (Some(target), Some(defaults)) = (game.as_object_mut(), defaults.as_object()) {
+        for (key, value) in defaults {
+            target.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+    }
+    json!({
+        "variant": "xiangqi",
+        "engines": engines,
+        "selected": selected,
+        "game": game,
+        "output_dir": dir.join("records").to_string_lossy()
+    })
+}
+
+fn run_case(dir: &Path, config: &Value, extra: &[&str]) -> (bool, Vec<Value>, String) {
+    let config_path = dir.join("config.json");
+    fs::write(&config_path, serde_json::to_string_pretty(config).unwrap()).unwrap();
+    let output = Command::new(cli_exe())
+        .arg("--config")
+        .arg(&config_path)
+        .arg("run")
+        .arg("--events")
+        .arg("jsonl")
+        .args(extra)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let events: Vec<Value> = stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|e| panic!("bad event {line}: {e}")))
+        .collect();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    (output.status.success(), events, stderr)
+}
+
+fn of_type<'a>(events: &'a [Value], kind: &str) -> Vec<&'a Value> {
+    events
+        .iter()
+        .filter(|event| event["type"] == kind)
+        .collect()
+}
+
+fn record_paths(value: &Value) -> Vec<PathBuf> {
+    value["record_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|path| PathBuf::from(path.as_str().unwrap()))
+        .collect()
+}
+
+fn by_ext<'a>(paths: &'a [PathBuf], extension: &str) -> &'a PathBuf {
+    paths
+        .iter()
+        .find(|path| path.extension().map_or(false, |ext| ext == extension))
+        .unwrap_or_else(|| panic!("missing .{extension} in {paths:?}"))
+}
+
+fn files_under(root: &Path) -> Vec<PathBuf> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, &mut out);
+    out.sort();
+    out
+}
+
+const MATE_IN_ONE_FEN: &str = "4k4/1N1R1R3/9/9/9/9/4P4/9/9/4K4 w - - 0 1";
+const CHECK_LOOP_FEN: &str = "4k4/R8/9/9/9/9/9/9/9/5K3 w - - 0 1";
+const CHECK_RED_SCRIPT: &str = "a8a9,a9a8,a8a9,a9a8";
+const CHECK_BLACK_SCRIPT: &str = "e9e8,e8e9,e9e8,e8e9";
+// 两个边兵避免双方无进攻子力提前和棋，专门检验士的往返循环。
+const SHUFFLE_FEN: &str = "3a1k3/9/9/p8/9/9/P8/9/9/3AK4 w - - 0 1";
+
+fn mate_config(dir: &Path) -> Value {
+    base_config(
+        dir,
+        vec![
+            mock_engine("red", "脚本红方", &["--script", "d8e8", "--delay-ms", "1"]),
+            mock_engine("black", "脚本黑方", &["--delay-ms", "1"]),
+        ],
+        &["red", "black"],
+        json!({"initial_fen": MATE_IN_ONE_FEN, "move_time_sec": 10}),
+    )
+}
+
+fn shuffle_config(dir: &Path, extra_game: Value) -> Value {
+    let mut game = json!({
+        "initial_fen": SHUFFLE_FEN,
+        "record_draws": true
+    });
+    if let (Some(target), Some(extra)) = (game.as_object_mut(), extra_game.as_object()) {
+        for (key, value) in extra {
+            target.insert(key.clone(), value.clone());
+        }
+    }
+    base_config(
+        dir,
+        vec![
+            mock_engine(
+                "red",
+                "红士",
+                &[
+                    "--style",
+                    "first",
+                    "--script",
+                    "d0e1,e1d0,d0e1,e1d0",
+                    "--delay-ms",
+                    "1",
+                ],
+            ),
+            mock_engine(
+                "black",
+                "黑士",
+                &[
+                    "--style",
+                    "first",
+                    "--script",
+                    "d9e8,e8d9,d9e8,e8d9",
+                    "--delay-ms",
+                    "1",
+                ],
+            ),
+        ],
+        &["red", "black"],
+        game,
+    )
+}
+
+#[test]
+fn decisive_and_draw_games_export_three_formats_to_result_folders() {
+    // 一步杀：红方 d8e8 车六平五 将死，写入 records/red_win。
+    let dir = temp_case("mate");
+    let config = mate_config(&dir);
+    let (ok, events, stderr) = run_case(&dir, &config, &[]);
+    assert!(ok, "stderr: {stderr}");
+    let end = of_type(&events, "game_end")[0];
+    assert_eq!(end["result"], "red_win");
+    assert_eq!(end["reason"], "checkmate");
+    assert_eq!(end["plies"], 1);
+    let paths = record_paths(end);
+    assert_eq!(paths.len(), 3);
+    let extensions: BTreeSet<String> = paths
+        .iter()
+        .map(|p| p.extension().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        extensions,
+        BTreeSet::from(["pgn".into(), "txt".into(), "json".into()])
+    );
+    let red_dir = dir.join("records").join("red_win");
+    assert!(paths
+        .iter()
+        .all(|p| p.is_file() && p.parent() == Some(red_dir.as_path())));
+    assert_eq!(PathBuf::from(end["record_dir"].as_str().unwrap()), red_dir);
+
+    let pgn = fs::read_to_string(by_ext(&paths, "pgn")).unwrap();
+    assert!(pgn.contains("[Result \"1-0\"]"));
+    assert!(pgn.contains("[Variant \"Xiangqi\"]"));
+    assert!(pgn.contains("1. d8e8 {车六平五} 1-0"));
+    assert!(pgn.contains("[Event \"机斗引擎对战\"]"));
+    let txt = fs::read_to_string(by_ext(&paths, "txt")).unwrap();
+    assert!(txt.contains("机斗 · 中国象棋棋谱"));
+    assert!(txt.contains("车六平五"));
+    assert!(txt.contains("结果：红胜（1-0）"));
+    assert!(txt.contains("最终局面（FEN）："));
+    let json: Value =
+        serde_json::from_str(&fs::read_to_string(by_ext(&paths, "json")).unwrap()).unwrap();
+    assert_eq!(json["result"], "1-0");
+    assert_eq!(json["result_label"], "红胜");
+    assert_eq!(json["termination_code"], "checkmate");
+    assert_eq!(json["moves"][0]["iccs"], "d8e8");
+    assert_eq!(json["moves"][0]["chinese"], "车六平五");
+    assert_eq!(of_type(&events, "move_played")[0]["notation"], "车六平五");
+    let summary = of_type(&events, "match_end")[0];
+    assert_eq!(summary["finished_games"], 1);
+    assert_eq!(summary["decided"], 1);
+    assert_eq!(summary["draws"], 0);
+    assert_eq!(summary["records"].as_array().unwrap().len(), 3);
+    let _ = fs::remove_dir_all(dir);
+
+    // 三次重复和棋：默认同样导出三种格式，但进入独立的 draw 文件夹。
+    let dir = temp_case("draw");
+    let config = shuffle_config(&dir, json!({}));
+    let (ok, events, stderr) = run_case(&dir, &config, &[]);
+    assert!(ok, "stderr: {stderr}");
+    let end = of_type(&events, "game_end")[0];
+    assert_eq!(end["result"], "draw");
+    assert_eq!(end["reason"], "threefold_repetition");
+    let paths = record_paths(end);
+    assert_eq!(paths.len(), 3);
+    let draw_dir = dir.join("records").join("draw");
+    assert!(paths
+        .iter()
+        .all(|p| p.is_file() && p.parent() == Some(draw_dir.as_path())));
+    assert_eq!(PathBuf::from(end["record_dir"].as_str().unwrap()), draw_dir);
+    let pgn = fs::read_to_string(by_ext(&paths, "pgn")).unwrap();
+    assert!(pgn.contains("[Result \"1/2-1/2\"]"));
+    assert!(pgn.contains("[Termination \"三次重复 · 和棋\"]"));
+    let json: Value =
+        serde_json::from_str(&fs::read_to_string(by_ext(&paths, "json")).unwrap()).unwrap();
+    assert_eq!(json["result"], "1/2-1/2");
+    assert_eq!(json["result_label"], "和棋");
+    assert_eq!(json["move_count"], 8);
+    assert!(end["remaining_ms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|v| v.as_u64().unwrap() > 0));
+    assert_eq!(of_type(&events, "move_played").len(), 8);
+    let summary = of_type(&events, "match_end")[0];
+    assert_eq!(summary["draws"], 1);
+    assert_eq!(summary["decided"], 0);
+    assert_eq!(summary["records"].as_array().unwrap().len(), 3);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn record_formats_folders_and_draw_toggle_are_user_configurable() {
+    // 用户指定红胜文件夹 + 只选 PGN/JSON 两种格式。
+    let dir = temp_case("custom-win");
+    let mut config = mate_config(&dir);
+    config["game"]["record_formats"] = json!(["pgn", "json"]);
+    config["game"]["record_dirs"] = json!({
+        "red_win": "custom/我的红胜",
+        "black_win": "custom/黑胜",
+        "draw": "custom/和棋"
+    });
+    let (ok, events, stderr) = run_case(&dir, &config, &[]);
+    assert!(ok, "stderr: {stderr}");
+    let end = of_type(&events, "game_end")[0];
+    let paths = record_paths(end);
+    assert_eq!(paths.len(), 2);
+    let red_dir = dir.join("custom").join("我的红胜");
+    assert!(paths
+        .iter()
+        .all(|p| p.is_file() && p.parent() == Some(red_dir.as_path())));
+    assert!(paths.iter().any(|p| p.extension().unwrap() == "pgn"));
+    assert!(paths.iter().any(|p| p.extension().unwrap() == "json"));
+    assert!(!paths.iter().any(|p| p.extension().unwrap() == "txt"));
+    assert!(files_under(&dir.join("custom").join("黑胜")).is_empty());
+    assert!(files_under(&dir.join("custom").join("和棋")).is_empty());
+    let _ = fs::remove_dir_all(dir);
+
+    // 关闭“保存和棋”后，和棋不产生任何文件，也不计入 records。
+    let dir = temp_case("no-draw");
+    let config = shuffle_config(
+        &dir,
+        json!({
+            "record_formats": ["txt"],
+            "record_draws": false,
+            "record_dirs": {"red_win": "w", "black_win": "l", "draw": "custom-draw"}
+        }),
+    );
+    let (ok, events, stderr) = run_case(&dir, &config, &[]);
+    assert!(ok, "stderr: {stderr}");
+    let end = of_type(&events, "game_end")[0];
+    assert_eq!(end["result"], "draw");
+    assert_eq!(record_paths(end).len(), 0);
+    assert!(end["record_dir"].is_null());
+    let summary = of_type(&events, "match_end")[0];
+    assert_eq!(summary["draws"], 1);
+    assert_eq!(summary["records"].as_array().unwrap().len(), 0);
+    assert!(!dir.join("custom-draw").exists());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn ponder_hits_and_think_summaries_show_nps_and_chinese_pv() {
+    let dir = temp_case("ponder");
+    let config = base_config(
+        &dir,
+        vec![
+            mock_engine(
+                "red",
+                "长将红方",
+                &[
+                    "--style",
+                    "first",
+                    "--script",
+                    CHECK_RED_SCRIPT,
+                    "--delay-ms",
+                    "2",
+                ],
+            ),
+            mock_engine(
+                "black",
+                "应将黑方",
+                &[
+                    "--style",
+                    "first",
+                    "--script",
+                    CHECK_BLACK_SCRIPT,
+                    "--delay-ms",
+                    "2",
+                ],
+            ),
+        ],
+        &["red", "black"],
+        json!({"initial_fen": CHECK_LOOP_FEN, "ponder": true}),
+    );
+    let (ok, events, stderr) = run_case(&dir, &config, &[]);
+    assert!(ok, "stderr: {stderr}");
+    let moves = of_type(&events, "move_played");
+    let ucis: Vec<&str> = moves.iter().map(|m| m["uci"].as_str().unwrap()).collect();
+    assert_eq!(
+        ucis,
+        ["a8a9", "e9e8", "a9a8", "e8e9", "a8a9", "e9e8", "a9a8", "e8e9"]
+    );
+    assert!(
+        moves.iter().any(|m| m["by_ponderhit"] == true),
+        "开启 Ponder 且预测正确时应至少有一次 ponderhit"
+    );
+    let thinking = of_type(&events, "thinking");
+    assert!(thinking.iter().any(|line| line["pondering"] == true));
+    assert!(thinking.iter().any(|line| line["pondering"] == false));
+    // 原始 UCI 行仍保留在 raw 里供调试，但面向用户的 summary 必须是 NPS + 中文推测步。
+    let first_pv = thinking
+        .iter()
+        .find(|line| !line["pv_notation"].as_array().unwrap().is_empty())
+        .expect("应有带主变的 info 行");
+    assert!(first_pv["raw"].as_str().unwrap().starts_with("info "));
+    let first_summary = first_pv["summary"].as_str().unwrap();
+    assert!(first_summary.starts_with("NPS "), "{first_summary}");
+    assert!(first_summary.contains("推测步："), "{first_summary}");
+    assert!(first_summary.contains("车九进一 将5进1"), "{first_summary}");
+    assert!(
+        !first_summary.contains("a8a9"),
+        "摘要不应直接展示 UCI 坐标：{first_summary}"
+    );
+    assert_eq!(first_pv["pv_notation"][0], "车九进一");
+    assert_eq!(first_pv["pv_notation"][1], "将5进1");
+    let info_string = thinking
+        .iter()
+        .find(|line| line["info"].is_null())
+        .expect("mock 会输出 info string");
+    let human = info_string["summary"].as_str().unwrap();
+    assert!(!human.starts_with("info string"), "{human}");
+    assert!(human.starts_with("引擎信息："), "{human}");
+
+    let end = of_type(&events, "game_end")[0];
+    assert_eq!(end["result"], "black_win");
+    assert_eq!(end["reason"], "perpetual_check");
+    let paths = record_paths(end);
+    assert_eq!(paths.len(), 3);
+    let black_dir = dir.join("records").join("black_win");
+    assert!(paths
+        .iter()
+        .all(|p| p.parent() == Some(black_dir.as_path())));
+    let pgn = fs::read_to_string(by_ext(&paths, "pgn")).unwrap();
+    assert!(pgn.contains("[Result \"0-1\"]"));
+    assert!(pgn.contains("[Termination \"长将判负\"]"));
+    assert!(pgn.contains("4. a9a8 {车九退一} e8e9 {将5退1} 0-1"));
+    assert_eq!(of_type(&events, "progress")[0]["scoreboard"][1]["wins"], 1);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn asian_rule_decides_single_side_perpetual_check_at_second_occurrence() {
+    let dir = temp_case("asian");
+    let config = base_config(
+        &dir,
+        vec![
+            mock_engine(
+                "red",
+                "长将红方",
+                &["--script", CHECK_RED_SCRIPT, "--delay-ms", "1"],
+            ),
+            mock_engine(
+                "black",
+                "应将黑方",
+                &[
+                    "--style",
+                    "first",
+                    "--script",
+                    CHECK_BLACK_SCRIPT,
+                    "--delay-ms",
+                    "1",
+                ],
+            ),
+        ],
+        &["red", "black"],
+        json!({"initial_fen": CHECK_LOOP_FEN, "rule": "asian"}),
+    );
+    let (ok, events, stderr) = run_case(&dir, &config, &[]);
+    assert!(ok, "stderr: {stderr}");
+    let end = of_type(&events, "game_end")[0];
+    assert_eq!(end["reason"], "perpetual_check");
+    assert_eq!(end["plies"], 4, "亚规简化版第二次出现循环时即判长将方负");
+    let paths = record_paths(end);
+    assert_eq!(paths.len(), 3);
+    assert!(by_ext(&paths, "pgn").is_file());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn tian_tian_rule_runs_via_cli_and_ends_after_seventh_check() {
+    let dir = temp_case("tian-tian");
+    let config = base_config(
+        &dir,
+        vec![
+            mock_engine(
+                "red",
+                "长将红方",
+                &[
+                    "--style",
+                    "first",
+                    "--script",
+                    "a8a9,a9a8,a8a9,a9a8,a8a9,a9a8,a8a9",
+                    "--delay-ms",
+                    "1",
+                ],
+            ),
+            mock_engine(
+                "black",
+                "应将黑方",
+                &[
+                    "--style",
+                    "first",
+                    "--script",
+                    "e9e8,e8e9,e9e8,e8e9,e9e8,e8e9,e9e8,e8e9,e9e8,e8e9,e9e8,e8e9",
+                    "--delay-ms",
+                    "1",
+                ],
+            ),
+        ],
+        &["red", "black"],
+        json!({"initial_fen": CHECK_LOOP_FEN, "rule": "tian_tian"}),
+    );
+    let (ok, events, stderr) = run_case(&dir, &config, &[]);
+    assert!(ok, "stderr: {stderr}");
+    let end = of_type(&events, "game_end")[0];
+    assert_eq!(end["result"], "black_win");
+    assert_eq!(end["reason"], "perpetual_check");
+    assert_eq!(end["plies"], 13, "天天象棋一子长将允许6次将军，第7次判负");
+    let paths = record_paths(end);
+    assert_eq!(paths.len(), 3);
+    assert!(paths
+        .iter()
+        .all(|p| p.is_file() && p.parent() == Some(dir.join("records/black_win").as_path())));
+    let pgn = fs::read_to_string(by_ext(&paths, "pgn")).unwrap();
+    assert!(pgn.contains("[GameRule \"天天象棋规则（简化） (tian_tian)\"]"));
+    assert!(pgn.contains("[Termination \"长将判负\"]"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn other_rule_presets_run_end_to_end() {
+    // 世规/程序竞赛规/只禁长将/不判循环作为配置值可通过 CLI 正常执行。
+    let expectations: [(&str, Option<&str>, u32, &str); 4] = [
+        ("world", Some("perpetual_check"), 8, "black_win"),
+        ("computer", Some("perpetual_check"), 8, "black_win"),
+        ("allow_chase", Some("perpetual_check"), 4, "black_win"),
+        ("no_judgement", None, 10, "draw"),
+    ];
+    for (rule, reason, plies, result) in expectations {
+        let dir = temp_case(rule);
+        let config = base_config(
+            &dir,
+            vec![
+                mock_engine(
+                    "red",
+                    "红",
+                    &[
+                        "--style",
+                        "first",
+                        "--script",
+                        CHECK_RED_SCRIPT,
+                        "--delay-ms",
+                        "1",
+                    ],
+                ),
+                mock_engine(
+                    "black",
+                    "黑",
+                    &[
+                        "--style",
+                        "first",
+                        "--script",
+                        CHECK_BLACK_SCRIPT,
+                        "--delay-ms",
+                        "1",
+                    ],
+                ),
+            ],
+            &["red", "black"],
+            json!({"initial_fen": CHECK_LOOP_FEN, "rule": rule, "record_draws": false}),
+        );
+        if rule == "no_judgement" {
+            let (ok, events, stderr) = run_case(&dir, &config, &["--max-plies", "10"]);
+            assert!(ok, "stderr: {stderr}");
+            let end = of_type(&events, "game_end")[0];
+            assert_eq!(end["reason"], "move_limit");
+            assert_eq!(end["plies"], 10);
+            assert_eq!(end["result"], "draw");
+            // 未判决的盘面无论重复多少次，都不会出现循环判负。
+            assert!(of_type(&events, "game_end").len() == 1);
+        } else {
+            let (ok, events, stderr) = run_case(&dir, &config, &[]);
+            assert!(ok, "stderr: {stderr}");
+            let end = of_type(&events, "game_end")[0];
+            assert_eq!(end["reason"], reason.unwrap(), "rule {rule}");
+            assert_eq!(end["plies"], plies, "rule {rule}");
+            assert_eq!(end["result"], result, "rule {rule}");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn illegal_move_crash_and_timeout_are_forfeits_with_records() {
+    let dir = temp_case("illegal");
+    let config = base_config(
+        &dir,
+        vec![
+            mock_engine("a", "非法甲", &["--illegal-at", "1"]),
+            mock_engine("b", "正常乙", &["--delay-ms", "1"]),
+        ],
+        &["a", "b"],
+        json!({"move_time_sec": 10}),
+    );
+    let (ok, events, stderr) = run_case(&dir, &config, &[]);
+    assert!(ok, "stderr: {stderr}");
+    let end = of_type(&events, "game_end")[0];
+    assert_eq!(end["result"], "black_win");
+    assert_eq!(end["reason"], "illegal_move");
+    assert!(end["detail"].as_str().unwrap().contains("a9j9"));
+    let paths = record_paths(end);
+    assert_eq!(paths.len(), 3);
+    assert!(paths
+        .iter()
+        .all(|p| p.is_file() && p.parent() == Some(dir.join("records/black_win").as_path())));
+    let _ = fs::remove_dir_all(dir);
+
+    let dir = temp_case("crash");
+    let config = base_config(
+        &dir,
+        vec![
+            mock_engine("a", "崩溃甲", &["--crash-at", "1"]),
+            mock_engine("b", "正常乙", &["--delay-ms", "1"]),
+        ],
+        &["a", "b"],
+        json!({"move_time_sec": 10}),
+    );
+    let (ok, events, stderr) = run_case(&dir, &config, &[]);
+    assert!(ok, "stderr: {stderr}");
+    let end = of_type(&events, "game_end")[0];
+    assert_eq!(end["result"], "black_win");
+    assert_eq!(end["reason"], "engine_error");
+    assert_eq!(record_paths(end).len(), 3);
+    assert!(record_paths(end).iter().all(|p| p.is_file()));
+    let _ = fs::remove_dir_all(dir);
+
+    // 局时 1 秒 + 200ms 通信宽限；甲每步睡 1400ms，应超时判负。
+    let dir = temp_case("timeout");
+    let config = base_config(
+        &dir,
+        vec![
+            mock_engine("a", "慢甲", &["--delay-ms", "1400"]),
+            mock_engine("b", "正常乙", &["--delay-ms", "1"]),
+        ],
+        &["a", "b"],
+        json!({"game_time_sec": 1}),
+    );
+    let (ok, events, stderr) = run_case(&dir, &config, &[]);
+    assert!(ok, "stderr: {stderr}");
+    let end = of_type(&events, "game_end")[0];
+    assert_eq!(end["result"], "black_win");
+    assert_eq!(end["reason"], "time_forfeit");
+    assert!(end["detail"].as_str().unwrap().contains("局时超时"));
+    assert_eq!(record_paths(end).len(), 3);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn three_engines_play_exactly_total_games_with_pairwise_schedule() {
+    let dir = temp_case("three");
+    let config = base_config(
+        &dir,
+        vec![
+            mock_engine("a", "甲", &["--style", "first", "--delay-ms", "1"]),
+            mock_engine("b", "乙", &["--style", "last", "--delay-ms", "1"]),
+            mock_engine("c", "丙", &["--style", "random", "--delay-ms", "1"]),
+        ],
+        &["a", "b", "c"],
+        json!({"total_games": 3, "max_plies": 4, "rule": "asian", "record_draws": true}),
+    );
+    let (ok, events, stderr) = run_case(&dir, &config, &[]);
+    assert!(ok, "stderr: {stderr}");
+    let starts = of_type(&events, "game_start");
+    assert_eq!(starts.len(), 3, "三盘必须恰好三盘");
+    let pairs: Vec<(&str, &str)> = starts
+        .iter()
+        .map(|g| {
+            (
+                g["red"]["id"].as_str().unwrap(),
+                g["black"]["id"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(pairs, [("a", "b"), ("a", "c"), ("b", "c")]);
+    let ends = of_type(&events, "game_end");
+    assert_eq!(ends.len(), 3);
+    for end in &ends {
+        assert_eq!(end["result"], "draw");
+        let paths = record_paths(end);
+        assert_eq!(paths.len(), 3);
+        assert!(paths
+            .iter()
+            .all(|p| p.parent() == Some(dir.join("records/draw").as_path())));
+    }
+    let summary = of_type(&events, "match_end")[0];
+    assert_eq!(summary["finished_games"], 3);
+    assert_eq!(summary["draws"], 3);
+    assert_eq!(summary["records"].as_array().unwrap().len(), 9);
+    let board = summary["scoreboard"].as_array().unwrap();
+    assert_eq!(board.len(), 3);
+    for row in board {
+        // 三引擎单循环：每个引擎分别与另外两个引擎各下一盘。
+        assert_eq!(row["games"], 2);
+        assert_eq!(row["draws"], 2);
+        assert_eq!(row["points"], 1.0);
+    }
+    assert_eq!(files_under(&dir.join("records/draw")).len(), 9);
+    assert!(files_under(&dir.join("records/red_win")).is_empty());
+    assert!(files_under(&dir.join("records/black_win")).is_empty());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn probe_command_returns_structured_uci_options() {
+    let output = Command::new(cli_exe())
+        .args(["probe", "--path", cli_exe(), "--arg", "mock-uci", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let info: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(info["name"], "EnginePKMock 0.1");
+    let options = info["options"].as_array().unwrap();
+    assert!(options
+        .iter()
+        .any(|o| o["name"] == "Threads" && o["max"] == 256));
+    assert!(options
+        .iter()
+        .any(|o| o["name"] == "Style" && o["type"] == "combo"));
+    assert!(options
+        .iter()
+        .any(|o| o["name"] == "Reset Counter" && o["type"] == "button"));
+}
+
+fn next_matching(
+    rx: &Receiver<Value>,
+    deadline: Instant,
+    predicate: impl Fn(&Value) -> bool,
+) -> Option<Value> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(event) if predicate(&event) => return Some(event),
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+fn wait_child(mut child: std::process::Child, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+fn write_control_config(dir: &Path, config: &Value) -> PathBuf {
+    let path = dir.join("config.json");
+    fs::write(&path, serde_json::to_string_pretty(config).unwrap()).unwrap();
+    path
+}
+
+fn spawn_controlled(
+    config_path: &Path,
+) -> (
+    std::process::Child,
+    std::process::ChildStdin,
+    Receiver<Value>,
+) {
+    let mut child = Command::new(cli_exe())
+        .arg("--config")
+        .arg(config_path)
+        .args(["run", "--events", "jsonl"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel::<Value>();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if let Ok(event) = serde_json::from_str::<Value>(&line) {
+                if tx.send(event).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    (child, stdin, rx)
+}
+
+#[test]
+fn stdin_pause_stops_pondering_until_resume_and_stop_aborts_cleanly() {
+    let dir = temp_case("controls");
+    let config = base_config(
+        &dir,
+        vec![
+            mock_engine(
+                "red",
+                "长将红方",
+                &[
+                    "--style",
+                    "first",
+                    "--script",
+                    CHECK_RED_SCRIPT,
+                    "--delay-ms",
+                    "120",
+                ],
+            ),
+            mock_engine(
+                "black",
+                "应将黑方",
+                &[
+                    "--style",
+                    "first",
+                    "--script",
+                    CHECK_BLACK_SCRIPT,
+                    "--delay-ms",
+                    "120",
+                ],
+            ),
+        ],
+        &["red", "black"],
+        json!({"initial_fen": CHECK_LOOP_FEN, "ponder": true, "total_games": 1}),
+    );
+    let config_path = write_control_config(&dir, &config);
+    let (child, mut stdin, rx) = spawn_controlled(&config_path);
+
+    // 让至少一着发生（此时另一方在后台思考），然后暂停。
+    assert!(
+        next_matching(&rx, Instant::now() + Duration::from_secs(6), |e| {
+            e["type"] == "move_played"
+        })
+        .is_some(),
+        "第一着应在超时前出现"
+    );
+    stdin.write_all(b"pause\n").unwrap();
+    stdin.flush().unwrap();
+    let paused = next_matching(&rx, Instant::now() + Duration::from_secs(4), |e| {
+        e["type"] == "status" && e["state"] == "paused"
+    });
+    assert!(paused.is_some(), "应进入 paused 状态");
+
+    // 暂停稳定后至少 650ms：不能再有思考流或着法（后台思考必须已停止）。
+    let quiet_until = Instant::now() + Duration::from_millis(650);
+    loop {
+        let remaining = quiet_until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(event) => {
+                let kind = event["type"].as_str().unwrap_or("");
+                assert!(
+                    kind != "thinking" && kind != "move_played",
+                    "暂停期间不应继续产生 {kind} 事件：{event}"
+                );
+            }
+            Err(_) => break,
+        }
+    }
+
+    stdin.write_all(b"resume\n").unwrap();
+    stdin.flush().unwrap();
+    let end = next_matching(&rx, Instant::now() + Duration::from_secs(12), |e| {
+        e["type"] == "match_end"
+    });
+    let end = end.expect("恢复后应在超时前结束");
+    assert_eq!(end["aborted"], false);
+    assert_eq!(end["finished_games"], 1);
+    assert_eq!(end["decided"], 1);
+    assert_eq!(end["records"].as_array().unwrap().len(), 3);
+    drop(stdin);
+    assert!(wait_child(child, Duration::from_secs(3)));
+    assert_eq!(files_under(&dir.join("records/black_win")).len(), 3);
+    let _ = fs::remove_dir_all(&dir);
+
+    // 再跑一次：暂停后直接 Stop，进程应及时退出，当前盘不记录。
+    let dir = temp_case("stop");
+    let mut config = config;
+    config["output_dir"] = json!(dir.join("records").to_string_lossy());
+    let config_path = write_control_config(&dir, &config);
+    let (child, mut stdin, rx) = spawn_controlled(&config_path);
+    assert!(
+        next_matching(&rx, Instant::now() + Duration::from_secs(6), |e| {
+            e["type"] == "status" && e["state"] == "running"
+        })
+        .is_some()
+    );
+    stdin.write_all(b"pause\n").unwrap();
+    stdin.flush().unwrap();
+    assert!(
+        next_matching(&rx, Instant::now() + Duration::from_secs(4), |e| {
+            e["type"] == "status" && e["state"] == "paused"
+        })
+        .is_some()
+    );
+    stdin.write_all(b"stop\n").unwrap();
+    stdin.flush().unwrap();
+    let end = next_matching(&rx, Instant::now() + Duration::from_secs(5), |e| {
+        e["type"] == "match_end"
+    })
+    .expect("停止后应发出 match_end");
+    assert_eq!(end["aborted"], true);
+    assert_eq!(end["finished_games"], 0);
+    assert!(end["records"].as_array().unwrap().is_empty());
+    drop(stdin);
+    assert!(
+        wait_child(child, Duration::from_secs(3)),
+        "停止后 CLI 应及时退出"
+    );
+    assert!(files_under(&dir.join("records")).is_empty());
+    let _ = fs::remove_dir_all(dir);
+}

@@ -1,0 +1,168 @@
+# EnginePK（机斗）架构、事件与扩展指南
+
+## 1. 设计目标
+
+1. **窗口轻、跨平台**：`enginepk-gui` 使用 egui/eframe 的 glow OpenGL 后端，Windows/Linux/macOS 同一套 Rust 代码；不嵌入浏览器、不带运行时。窗口只做配置、棋盘呈现、导入/云库界面与子进程控制。
+2. **规则可验证**：棋种逻辑独立、纯 Rust、可单元测试；通用对战层不含象棋棋子/走法。
+3. **协议稳定**：CLI 的 JSONL 是窗口与外部工具的唯一运行契约；CLI 人读输出与 JSONL 分开。
+4. **容易扩展**：棋种实现 `Variant`；导航/导入/云库/主题与规则解耦；UI 模块有配置文件模型。
+
+## 2. 运行时序
+
+```text
+用户点“开始对战”（单行设置栏右侧，位于对局数/状态徽标旁）
+  │
+  ▼
+GuiApp::start_match
+  ├─ AppConfig::validate_structure + resolve（绝对引擎路径、三类棋谱目录、输出目录）
+  ├─ 保存配置（原 config.json）
+  ├─ 写运行快照 %TEMP%/enginepk/runs/run-<pid>-<id>.json（Windows；其他 OS std::env::temp_dir）
+  └─ 隐藏启动: enginepk run --config <snapshot> --events jsonl
+                    stdin = piped  (pause / resume / stop)
+                    stdout = JSONL MatchEvent → 读取线程 → GUI 事件应用
+                    stderr = 诊断 → 仅异常退出时显示给用户
+                          │
+                          ▼
+                run_match::<Xiangqi>
+                  ├─ build_schedule_with_swap(selected, total_games, swap_colors_each_game)
+                  ├─ 每盘:
+                  │    GameStart → 启动红/黑两个 UCI 子进程
+                  │    uci → 收集 id/option → uciok → setoption → isready
+                  │    ucinewgame → isready → EngineReady
+                  │    TurnStart → position/go（或 ponderhit） → Thinking*
+                  │      Thinking 同时带 raw（原 UCI）、summary（NPS+中文推测步）、pv_notation
+                  │    bestmove → 校验/落子/扣时/加秒 → MovePlayed → judge
+                  │    若终局 → 按结果/AI 规则选择目录 → 每格式写棋谱 → GameEnd(record_paths[]) → Progress
+                  │    quit/超时强杀两个引擎
+                  └─ Status(Finished|Stopping) → MatchEnd → 进程 exit(0)
+```
+
+`GuiApp::poll_workers` 每帧 `try_recv` 工作线程消息，`poll_child` 用 `try_wait` 回收子进程，不阻塞 UI。`on_exit` 向 CLI 发 `stop`，最多等 700ms，再 kill，并删除临时快照。CLI 启动引擎子进程时 Windows 使用 `CREATE_NO_WINDOW`；Linux/macOS 直接 `Command`。
+
+## 3. 核心模块
+
+### 3.1 `src/variant`
+
+- `Color::{Red, Black}`：先手/后手（其他棋种可映射 White/Black）。
+- `RuleSet` 七种：`Chinese`、`Asian`、`TianTian`、`World`、`Computer`、`AllowChase`、`NoJudgement`，JSON 代码分别为 `chinese/asian/tian_tian/world/computer/allow_chase/no_judgement`。`RuleSet::all()` 与 `summary_zh()` 供界面/CLI 使用。
+- `EndReason`：`checkmate/stalemate/perpetual_check/perpetual_chase/cycle_violation/threefold_repetition/fivefold_repetition/repetition_draw/sixty_move_rule/tian_tian_move_limit/insufficient_material/move_limit/time_forfeit/illegal_move/engine_error`。
+- `RecordFormat::{Pgn,Txt,Json}`：由棋种 `render_record(format, …)` 分派。
+- `RecordMeta`：事件/地点/日期/轮次/盘号/红黑/结果/终止中文与代码/详细说明/棋规/起始 FEN/时间控制/剩余用时/软件名。
+- `ClockState`：`remaining_ms[2]`、`increment_ms`、`move_time_ms: Option<u64>`；`go_command(ponder)` 生成 UCI `wtime/btime/winc/binc/movetime`。
+- `GameView { initial, positions, moves }`：只读轨迹，`positions.len() == moves.len()+1`（`GameView` 派生 Copy 对借用结构存在泛型约束，跨多次调用可各自构造）。
+- `Variant` trait：局面/走法/FEN、`apply_move`、`judge`、**`pv_notation(position, pv)`**（主变转中文/可读）、**`render_record(format, meta, view)`**、`engine_position_command`。
+- `AnyVariant`：当前只有 `Xiangqi`；CLI 顶层按 `variant` 分派到 `run_match(&variant, …)`。
+
+### 3.2 `src/variant/xiangqi`
+
+- `board.rs`：90 格、FEN 校验、伪合法着、将军/将帅照面/牵制过滤、`apply_legal` 维护 rule60/回合；`pub(crate)` board 字段供 GUI 摆棋直接修改（写入前保留快照，切换模式/设起始时 FEN 校验）。
+- `rules.rs`：`classify_cycle` 输出 `Conduct`（中规用）与 `AsiaFinding`（亚规/世规用），`judge_cycle` 实现传统六套规则裁决表；`tian_tian_patterns` 从当前向前扫描至最近吃子，按稳定棋子 ID 统计连续将军/捉同一子及参与棋子（`TtKind::{PureCheck,PureChaseSame,AlternateCheckChase}`），`tt_verdict` 应用天天象棋的 6/12/18 回合、互长将/互长捉和棋、长将方禁招、五重复和、总 400 步等简化规则；`judge` 处理无合法着、子力不足、循环、自然限着。
+- `notation.rs`：中文纵线记谱。红方汉字数字、黑方阿拉伯数字；车/炮/兵/将直行进退写步数，马/相/仕斜行写到目标纵线番号（如 `马8进7`）；同线同兵种按前/中/后消歧，兵 4+ 用前/二/三/后。
+- `record.rs`：`render_pgn`（ICCS + 中文注释）、`render_txt`（中文排版 + 中文着法表 + 起始/最终 FEN）、`render_json`（`schema: enginepk.xiangqi.record/v1`，逐着 ICCS/中文/FEN）。
+
+### 3.3 `src/engine`
+
+- `options.rs`：`EngineOption { name, kind: Check|Spin|Combo|String|Button, default_value, min, max, vars }`；`validate(value)`；`is_builtin`。
+- `parser.rs`：纯函数 `parse_option_line`、`parse_search_info`、`parse_bestmove`。
+- `probe.rs`：`enginepk probe` 同步发 `uci`、收 `id/option/uciok`、退出并回收，带超时。
+- `process.rs`：`UciEngine::spawn(side, serial, path, args, Sender<EnginePacket>)`；stdout/stderr 读取线程；`PacketKind::{Line,BestMove,Stderr,Closed}`；`shutdown` 先 `quit` 等 450ms 再 kill。
+- `mock.rs`：`mock-uci` 子命令，内置 UCI 模拟引擎。支持完全 UCI 握手、选项、`position startpos|fen`、`go [ponder]`、`ponderhit`、`stop`；合法着生成使用本库象棋规则；风格 solid/aggressive/first/last/random；`--script` 强制合法着序列（后台思考预测错误被丢弃时不消耗脚本）；`--delay-ms`、`--illegal-at`、`--crash-at` 用于演示/测试。**不是棋力引擎**。自己的 id 为 `EnginePKMock 0.1`。
+
+### 3.4 `src/match_runner.rs`
+
+- `run_match<V: Variant>(variant, &ResolvedConfig, Sender<MatchEvent>, Receiver<Control>) -> Result<MatchSummary,String>`。
+- 每盘 `GameSession` 拥有自己的 UCI 包通道/暂存队列、两个 `EngineSlot`、轨迹、时钟、搜索模式 `Idle/Pondering/Active`、预测着法、暂停状态。
+- 等待原语：
+  - `wait_uciok`/`wait_readyok`：20ms 轮询控制输入，总截止时间 = 启动超时。
+  - `wait_active`：同时转发双方 `info`，处理 Pause/Stop，截止时间 = 预算 + 200ms。
+  - `wait_stale_bestmove`：预测错误发 `stop` 后消费旧 `bestmove`，2 秒超时判引擎错误。
+- 控制：`Control::{Pause,Resume,Stop}` 通过独立 `mpsc` 通道输入（CLI stdin 线程解析文本后发送）。暂停在当前一步 `bestmove` 落地后生效；`enter_pause_if_requested` 先停止并消费任何 Ponder，再停在暂停循环里直到 Resume/Stop；暂停期间不启动新搜索也不转发思考/着法。停止时未终局盘不写文件、不发 GameEnd，MatchEnd.aborted。
+- 选项下发：仅发送引擎声明过的选项；内建字段大小写不敏感映射到 `Threads`/`Hash`/`Ponder`（不存在则警告跳过）；其余 `custom_options` 经 schema 校验后发送；button 类型发送无 value 的 `setoption name <Name>`；未知自定义项警告跳过。
+- **思考摘要**：`handle_engine_line` 解析 `info`，对活跃方用当前局面、对后台方用“当前局面 + 已发送的预测应着”作为主变起点，调用 `Variant::pv_notation`，最多取前 12 步（`MAX_PV_NOTATION`）。`build_thinking_summary` 生成 `NPS {千分位} · 推测步：{中文}`；NPS 缺失时用 `nodes*1000/time` 估算；无 PV 显示 `NPS … · 引擎正在计算…`；`info string` 转“引擎信息：…”并翻译 Pikafish 常见的处理器/线程/NNUE 文本。原 UCI 行写 `raw`，结构化 `info` 保留，中文 PV 写 `pv_notation`。
+- **判定/计时**：`budget=min(remaining, move_time)`，200ms 通信宽限；宽限内返回接受并按实际耗时扣时（不扣成负数），超时判 `time_forfeit`；非法着/无着判 `illegal_move`，引擎退出/握手失败判 `engine_error`。
+- **导出**：`finish_complete` 对和棋检查 `record_draws`；`write_records` 根据结果从 `ResolvedConfig.record_dirs` 选目录（红胜/黑胜/和棋三个用户目录），对 `record_formats` 每项调用 `variant.render_record`；文件名 `<时间戳>_xiangqi_g<盘号>_<红id>_vs_<黑id>_<结果>.<ext>`，冲突加 `__2..`；返回实际写出的全部路径与所在目录；写失败记 error 日志而不中断整场。
+- `ScoreBook`：以已选引擎初始化；每盘更新 games/wins/losses/draws/points/red_games/black_games；输出 `progress.scoreboard` 与 `MatchEnd.scoreboard`。
+
+### 3.5 `src/config.rs` 与 `src/events.rs`
+
+- `AppConfig { variant, engines, selected, game, output_dir, ui }`；`GameConfig` 有 `record_formats`（默认全 3）、`record_draws`（默认 true）、`record_dirs {red_win, black_win, draw}`；`initial_fen` 可选。**`AppConfig::default()` / `default_for()` 不检测任何随包引擎**：`engines`、`selected` 均空；`enginepk init --engine` 或窗口才登记用户自备的引擎。发布脚本不复制引擎目录，`dist/` 无 `engines/`。
+- `GameConfig.swap_colors_each_game: bool` 默认 true：`ResolvedConfig::schedule()` 调 `build_schedule_with_swap`，同一对引擎下一次相遇时交换红黑；关闭后两侧始终为 `selected` 中靠前者执红。`build_schedule` 保留为默认交换行为。`UiConfig { language, theme, density, modules: Vec<ModulePref>, cloud_score_threshold, prevent_sleep }`；`language` 为 `zh-CN`/`en-US`/`ja-JP`/`ko-KR`/`vi-VN`/`th-TH`/`ru-RU`（默认 `zh-CN`）；`ModulePref { id, enabled, zone }`，`zone: left|main|right`。模块现为 **5 个**：`engines`（引擎管理与所选引擎参数一体化）、`board`、`thoughts`、`history`、`records`。默认布局：`engines`、`history`、`records` 在左侧栏，`board`、`thoughts` 在主区；`prevent_sleep=false`。`normalize_modules` 会移除旧 `parameters` 并把其 enabled 合并进 `engines`，补齐缺失/去重；`validate_structure` 校验。`RecordDirs` 在 `resolve(base_dir)` 解析为 `ResolvedRecordDirs { red_win: PathBuf, black_win: PathBuf, draw: PathBuf }`；`ResolvedConfig` 另带 `ui`。
+- `sync_rule_options(&mut AppConfig) -> Vec<RuleOptionSync>`：遍历引擎 `known_options`，找组合枚举选项（名称含 `rule` / `repetition` / `规则` / `棋规` / `重复`）且值集合含当前 `RuleSet` 的别名（如 `ChineseRule`、`AsianRule`、`SkyRule`/`TianTianRule`、`WorldRule`、`ComputerRule`、`AllowChase`、`NoJudgement`；匹配先去大小写/连字符/空格）。命中则把实际 `var` 原样写入 `EngineConfig.custom_options[option]`，返回变更供 GUI 提示；CLI `run` 在 resolve 前调用，GUI 在探测成功、切换棋规、开始前调用。无匹配值不动用户原设置。`Draw Rule`/`Rule60MaxPly` 等不会被误匹配（后者非 combo，前者无棋规别名）。
+- 模块标签：`engines` 引擎管理、`parameters` 引擎参数、`board` 棋盘、`thoughts` 思考过程、`history` 对局记录、`records` 棋谱导入与云库。
+- 事件定义见 `src/events.rs`；JSONL 字段为 snake_case，`Color` 为 `red/black`，`RuleSet` 为 `chinese/asian/tian_tian/world/computer/allow_chase/no_judgement`。
+
+### 3.6 `src/import.rs`
+
+- `import_file(path) -> Result<Vec<ImportedPosition>, String>`，`ImportedPosition { source, index, name, result, start_fen, final_fen, moves }`；文件上限 16MB，UTF-8。
+- `.fen`/普通文本：逐行 FEN；`.txt` 机斗文本棋谱读取“起始局面（FEN）/最终局面（FEN）/结果”行，否则按 FEN 行。
+- `.json`：递归支持数组、`positions`、`games`/`records` 数组、单局对象（`initial_fen/start_fen/fen/final_fen` + `moves` 字符串或 `{iccs}`）+ FEN 字符串数组；应用合法 ICCS 着法到最终局面。
+- `.pgn`：词法扫描标签、`{}` 注释、`;` 行注释、嵌套变化括号、NAG、多行；按结果记号和下一个 `Event` 边界切分多局（`Game` 等前导标签不会误切）；`InitialFEN/FEN` 起始，`Result` 记录，仅应用合法 ICCS 四字符坐标，遇到非坐标/非法着停止推进并保留此前局面。无坐标但有 FEN 标签的 PGN 仍可导入为局面。
+- 未识别扩展名按内容依次尝试 JSON→PGN 或 FEN→TXT→PGN（启发式）。
+
+### 3.7 `src/cloud.rs`
+
+- 端点 `http://www.chessdb.cn/chessdb.php`，`queryall&learn=1&showall=1&json=1&board=<FEN>`；`ENGINEPK_CLOUD_ENDPOINT` 可覆盖（便于自建代理或本地测试）。
+- `parse_cloud_response(source, fen, body) -> CloudResult` 纯函数：本地 FEN 校验；解析 `status`（`ok`→取 `moves[]` 中 `score` 最大且最靠前的 `uci`；`invalid*`→`Invalid`；`unknown`/无着→`Unknown`；非 JSON/网络→`Error`）；`score_side` 为行棋方视角，`score_red = side_to_move==Red ? score : -score`，`advantage=|score_red|`；`best_move_chinese` 用 `Xiangqi::pv_notation`。
+- `CloudResult::passes_threshold(threshold)` 仅在 `Found && advantage >= threshold` 为真；`query_positions(items)` 顺序批量查询（`MAX_CLOUD_BATCH=32`），每请求 connect 4s/read 6s/write 4s，失败以 `Error` 结果返回不崩。
+- GUI worker 线程调用，`WorkerMsg::CloudFinished { query_id, results }` 回传；旧查询结果（id 不匹配）忽略。
+
+### 3.8 `src/gui`
+
+- `app.rs`：`GuiApp` 保存配置、UCI 探测任务、运行子进程、棋盘状态、导入队列、云库结果；`apply_event` 是 JSONL → UI 唯一入口；`draw_board_canvas` 用 egui Painter 绘制棋盘并返回点击格子；棋盘历史最多 200 用于撤销；`sync_board_from_fen` 处理 GameStart/MovePlayed 实况同步（MovePlayed 时把上一局面推入历史）；摆棋直接改 `board_position.board` 并允许暂时不合法，切回走棋/设为起始前用 `XiangqiPosition::from_fen(to_fen())` 校验。河界文字使用河带中线的同一 y（`point(file, rank 4/5)` 加减 `0.5*s`），楚河在左、汉界在右；旧的单独品牌标题 `header` 已移除。
+- `modules.rs`（`app` 的子模块）：`update()` 只创建一行高分顶设置栏 `TopBottomPanel::top("enginepk_menu_bar")` 再进入主区，不再创建 `header` 面板。`menu_bar` 最左绘制极简品牌标志（玉色圆角方块内一个象牙色棋子圆环+金点）与 EnginePK 字标，随后为“引擎/对战/棋谱/棋盘/主题/模块/系统”七个按钮；右侧用右向左布局依次放 Start/Pause/Stop、状态徽标（`phase.label()` + `phase.colors()`）、`对局 已完成 / 总数`、规则/局时提示，因此品牌、对局数、状态都在同一设置栏；`transport_strip` 已无 “enginepk-gui → enginepk CLI → UCI engines” 字样。`draw_menu_popup` **没有遮罩/变暗层**：仅用 `Area(Foreground)` 在 (16,54) 绘制设置面板，记录其 `popup_rect`；仅当指针按下位置在顶栏(48px)以下且不在 `popup_rect` 内时关闭，所以面板内 Checkbox/ComboBox/DragValue/主题卡片直接响应，顶栏菜单在面板打开时可直接切换。菜单内容编辑所有设置；“对战”含**后台思考**开关与“每局交换红黑方”，切换规则会调用 `sync_rule_options` 并在状态栏显示匹配结果；“系统”含界面语言（简体中文/English/日本語/한국어/Tiếng Việt/ไทย/Русский）与阻止睡眠开关。`render_side_zone`/`main_zone` 根据 `config.ui.modules` 的 enabled/zone 渲染五个模块：`module_engines` 标题为“引擎管理与参数”，逐个画引擎卡片；`engine_card` 在卡片内部对 `selected` 的引擎直接调用 `engine_settings`（无自身背景/边框/重复名称），所以线程数、Hash、后台思考和 UCI 选项内嵌在所选引擎卡内，取消勾选即收起；旧的独立 `engine_parameters_section` 已删除。`board_module` 含棋盘、模式/编辑调色板/撤销/重置/起始控制；`records_module` 含导入、列表、云库阈值与结果；`transport_strip` 显示进度、状态、提示。主题菜单调用 `theme::apply_theme` 即时切换。界面文本通过 `crate::i18n::t(zh,en)`/`pick`/`rule_label`/`rule_summary`/`module_label` 选择当前语言（`src/i18n.rs`，AtomicU8 当前语言，核心词条含日/韩/越/泰/俄翻译表，未列长说明回退英文；窗口启动时由 `ui.language` 设置，系统菜单切换即时生效）；配置键/事件/UCI 协议文本不翻译。`theme.rs::install_cjk_font` 会加载主 CJK 字体以及系统日/韩/泰/西里尔/越南语回退字体。
+- **应用图标**：`src/gui/app.rs::make_icon()` 用 128px 像素（4×4 超采样）生成透明圆角玉色底、象牙色单圆环与中心金点的 RGBA 图标，传给 eframe `with_icon` 作为窗口/任务栏图标；同一图形用矢量圆在顶栏绘制。文档/发行版使用预渲染的 `assets/icon.png`（256px，Pillow 生成，README 顶部展示，由 `scripts/package.ps1` 复制到 `dist/assets/`）。没有文字、渐变噪点或额外装饰。
+- `sleep.rs`：`SleepGuard { active, child }`；`set(true)` 在 Windows 调用 `SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED)`，macOS 启动 `caffeinate -i -w <pid>`，Linux 启动 `systemd-inhibit --what=idle:sleep --who=EnginePK --why=... --mode=block sleep infinity`；`set(false)` 用 `ES_CONTINUOUS` 恢复或 kill/wait 子进程，`Drop` 自动释放。GUI 启动时若配置 `ui.prevent_sleep=true` 则启用，系统菜单切换即时生效。
+- `theme.rs`：`Palette` 结构（含 board/thought 专用色），四套 `palette(name)`，全局 `CURRENT` + `p()`；`apply_theme(ctx,name,density)` 重建 egui 样式；CJK 字体按 Win/macOS/Linux 候选与 `ENGINEPK_FONT` 环境变量加载。`card()` 使用当前调色板。
+- `platform.rs`：`rfd::FileDialog` 跨平台选择引擎可执行文件、单个/多个棋谱文件、文件夹。
+
+## 4. JSONL 事件契约
+
+所有事件有 `type`；字段定义见 `src/events.rs`：
+
+| type | 关键字段 |
+|---|---|
+| `status` | `state`: `initializing/running/pausing/paused/stopping/finished`, `game?`, `finished_games`, `total_games`, `message` |
+| `match_start` | `software`, `version`, `variant`, `rule`, `total_games`, `time_control {game_time_ms,increment_ms,move_time_ms?,ponder}`, `engines[]`, `schedule[]` |
+| `game_start` | `game`, `total_games`, `round`, `red`, `black`（EngineBrief: id/name/threads/hash_mb）, `rule`, `initial_fen`, `time_control` |
+| `engine_ready` | `game`, `side`, `name`, `author`, `option_count`, `threads`, `hash_mb`, `ponder_supported`, `ponder_enabled` |
+| `turn_start` | `game`, `ply`, `move_number`, `side`, `remaining_ms`, `move_time_ms?`, `budget_ms`, `ponderhit` |
+| `thinking` | `game`, `side`, `name`, `ply`, `pondering`, `final_info`, **`raw`**, **`summary`**, **`pv_notation[]`**, `info?`（depth/seldepth/multipv/score/nodes/nps/hashfull/time_ms/pv） |
+| `move_played` | `game`, `ply`, `move_number`, `side`, `uci`, `notation`, `fen`, `remaining_ms`, `elapsed_ms`, `captured`, `check`, `by_ponderhit` |
+| `game_end` | `game`, `result`: `red_win/black_win/draw`, `winner?`, `reason`, `reason_label`, `detail`, `plies`, **`record_paths[]`**, `record_dir?`, `remaining_ms[2]` |
+| `progress` | `finished_games`, `total_games`, `decided`, `draws`, `red_wins`, `black_wins`, `scoreboard[]` |
+| `log` | `level`（debug/info/warn/error）, `message` |
+| `match_end` | `total_games`, `finished_games`, `decided`, `draws`, `red_wins`, `black_wins`, `aborted`, `records[]`, `scoreboard[]`, `elapsed_ms` |
+| `error` | `message`, `fatal`（保留） |
+
+- 1 基计数：`game` 从 1 开始，`ply` 是半回合序号，`move_number=ceil(ply/2)`。
+- stdout 只输出事件；人类模式是另一套中文格式。stdout 初始化阶段非 info 行/引擎 stderr 走 `log(debug)`。JSONL 写入线程每行 flush。
+- 示例 `thinking.summary`: `NPS 1,142,200 · 推测步：车九退一 将5进1`；`pv_notation`: `["车九退一","将5进1"]`；`raw`: `info depth 2 seldepth 4 multipv 1 score cp 14 nodes 109 ... nps 1141200 ... pv a9a8 e8e9`（mock 示例）。
+
+## 5. 棋盘、导入与云库数据流
+
+```text
+GameStart/MovePlayed ──sync_board_from_fen──▶ board_position / board_history / last_move
+                                           └─▶ draw_board_canvas 每帧绘制（live 时控件只读）
+用户点击棋子/目标格 ──handle_board_click──▶ 合法着则 apply_legal，或摆棋直接改 board
+导入文件 ──import::import_file──▶ imported_positions[] ──初始/终局──▶ load_board_position
+云库按钮 ──start_cloud_query──▶ 工作线程 cloud::query_positions ──CloudFinished──▶ cloud_results[]
+                                                  └─ 按 |score_red| >= ui.cloud_score_threshold 过滤展示
+云库结果“载入棋盘” ──load_board_position──▶ 棋盘可编辑 ──设为起始局面──▶ game.initial_fen
+```
+
+棋盘坐标：`board_position.board` 索引 `rank*9+file`（rank 0 红方底线，file 0 = a，8 = i）；绘制时屏幕 y 轴反向 `(9-rank)*s`。`draw_board_canvas` 的 `size = (available_width/10.2).clamp(27,42)`；UI 卡片先把棋盘居中；点击映射为最近交叉点（欧氏距离 ≤ 0.52*s 且 round 后在 a-i/0-9 内）。棋子字符来自 `notation::piece_short_name`。被将军的当前行棋方将/帅加 `red_soft` 光环。边沿编号只画上下两行，按红方视角右起为一：上沿中文数字 `九 八 七 六 五 四 三 二 一`，下沿阿拉伯数字 `9 8 7 6 5 4 3 2 1`；旧的 a–i、罗马数字与左侧 0–9 标签均已删除。河界文字使用河带中线（`point(2,4)-0.5s` 与 `point(6,5)+0.5s` 的 y 相同），均在中央河带内。
+
+## 6. 新增棋种/协议检查清单
+
+1. 在 `src/variant/<name>/` 实现本地类型和 `Variant`；外部只通过 FEN/走法字符串与 UCI 通信。
+2. `judge` 按该棋种返回 `Verdict`；`pv_notation` 把 UCI 主变转为该棋种可读记谱（必须保证不合法着时优雅截断）；`render_record(Pgn/Txt/Json)` 返回相应文本。`RuleSet` 如不适用可在 UI/配置层过滤或忽略。
+3. 在 `AnyVariant::from_id` 登记；CLI 顶层按 `resolved.variant` 分发到 `run_match::<Chess>(&Chess, …)`；`AppConfig::validate_structure/resolve` 的棋种白名单、`default_for`、GUI 规则下拉/棋盘模块按棋种扩展。
+4. 若使用不同协议（如 UCCI）：新增 `engine/<protocol>.rs`，把 `GameSession` 中的发送/接收抽象成 transport trait；probe/mock 也可按协议扩展。
+5. 在 `tests/` 添加棋种走法/循环、记录格式往返、导入/云库解析测试，再运行 `cargo test` 与跨目标 `cargo check`。
+
+## 7. 跨平台与依赖
+
+- Rust 依赖：`anyhow`、`chrono`、`clap`、`serde`/`serde_json`、`eframe`（egui/glow + x11/wayland）、`rfd`（原生文件对话框）、`ureq`（纯 HTTP 查询云库，无 TLS，可用 `ENGINEPK_CLOUD_ENDPOINT` 指向 HTTPS 代理）。Windows 无额外 `windows-sys` 直接依赖，原生对话框由 rfd 提供。
+- `src/gui` 在所有桌面 OS 编译；GUI 子系统属性仅 Windows 启用（`#![cfg_attr(windows, windows_subsystem = "windows")]`）；子进程创建 `CREATE_NO_WINDOW` 仅 Windows；其余路径/进程/字体逻辑可移植。
+- Release profile：`opt-level="s"`、`lto="thin"`、`codegen-units=1`、`strip=true`、`panic="abort"`。
+- `.github/workflows/ci.yml` 三系统 `cargo fmt --check` + `cargo test --all-targets` + `cargo build --release --bins`；本地 Windows 主机运行测试与 GUI，Linux/macOS 交叉 `cargo check`（仅编译检查，未在目标 OS 启动窗口）。

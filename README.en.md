@@ -1,0 +1,168 @@
+# EnginePK（机斗）
+
+<img src="assets/icon.png" width="72" height="72" align="right" alt="EnginePK icon">
+
+[简体中文](README.md) | **English**
+
+**Cross-platform Xiangqi (Chinese chess) UCI engine match runner: native window + standalone CLI.**  
+**EnginePK** is the English name and **机斗** is the Chinese name. Native Rust window for Windows / Linux / macOS. No engines are bundled.
+
+![EnginePK main window: single-row settings bar, empty engine list, Xiangqi file coordinates](docs/screenshots/gui-main.png)
+
+![Real-match NPS and Chinese principal variations, using an external engine added by the user](docs/screenshots/gui-thinking.png)
+
+## Highlights
+
+- **No bundled engines**: no engine binaries, neural-network weights or opening books are used, downloaded or included. Register engines yourself with “＋ Add engine” (at least two participant profiles). Each engine has its own Threads, Hash, pondering and all engine-specific UCI options.
+- **Reliable matches**: multi-engine round robin, exact total game count, base time / increment / move-time cap, native pondering, pause / resume / stop, and losses for timeouts, illegal moves or engine crashes.
+- **Readable thinking stream**: shows `NPS 1,234,567 · PV: 炮二平五 马8进7 …` Chinese notation instead of raw UCI. Raw protocol lines are preserved in JSONL `raw`.
+- **Seven simplified rule sets**: Chinese, Asian, **TianTian**, World, Computer contest, no-perpetual-check-only, and no-repetition-ruling.
+- **Game archive**: export PGN / TXT / JSON for each game at the same time. Red wins, Black wins and draws go to three user-selected folders (draw records are saved by default and can be disabled).
+- **Themes & layout**: Ink Jade / Midnight / Cinnabar / Paper themes and Comfortable / Compact density. Five modules can be enabled independently and placed in the left sidebar, main area or right sidebar. **“Engines & Parameters” is one truly integrated card**: selecting an engine expands Threads, Hash, pondering and all UCI options *inside that engine card*; there is no separate “Engine parameters” section or duplicate panel below. By default **Match History** and **Import & Cloud DB** are also in the lower left sidebar, while the main area keeps only the match console, board and thinking panels. Modules can still be moved freely from the Modules menu.
+- **Multilingual interface**: switch in System between **简体中文 / English / 日本語 / 한국어 / Tiếng Việt / ไทย / Русский**. Core interface strings are localized; longer untranslated descriptions fall back to English in non-Chinese languages. The choice is stored as `ui.language`, applies immediately and persists. Extra system fonts for Japanese, Korean, Thai, Cyrillic and Vietnamese are loaded automatically as fallbacks.
+- **New icon**: a minimal rounded jade tile with a single ivory Chinese-chess ring and one gold centre dot, with no text or decoration. It is used for the window / taskbar icon, the top-bar mark, this README and [`assets/icon.png`](assets/icon.png).
+- **Interactive board**: live match sync; when idle, click legal moves, undo/reset, freely place/erase pieces, or use the current legal position as the starting position.
+- **Import & cloud database**: import PGN (multiple games), JSON, FEN and TXT individually, in batch or by drag and drop; load initial or final positions onto the board. Query the Xiangqi cloud database and filter unbalanced positions with a Red-perspective score-gap threshold.
+- **Swap Red/Black each game**: on by default; whenever the same pair of engines meets again their colours are swapped (so with two engines, every game swaps). Disable it in Match settings to keep the earlier selected engine on Red.
+- **Automatic engine rule-option matching**: when an engine exposes a rule enum option (for example `Repetition Rule` or `Rule Set`), probing it or changing EnginePK's rule selects the corresponding value in that engine's own UCI options (matching ignores case, hyphens and spaces; if no value matches, the existing setting is kept).
+- **Prevent device sleep**: enable it in System to stop idle system sleep while EnginePK is running; turning it off or exiting restores normal behaviour. Uses `SetThreadExecutionState` on Windows, `caffeinate` on macOS and `systemd-inhibit` on Linux.
+
+## Quick start (Windows x64)
+
+1. Download `enginepk-0.1beta-windows-x64.zip` from [GitHub Releases v0.1beta](https://github.com/Gumingjie0312/EnginePK/releases/tag/v0.1beta) (Windows x64), or use a local build in [`dist/`](dist/).
+2. Run `enginepk-gui.exe`. The engine list is empty on first launch; keep `enginepk-gui.exe` and `enginepk.exe` in the same folder.
+3. In the left **Engines & Parameters** panel click “＋ Add engine”, choose a Xiangqi **UCI** engine executable of your own, then click “Add & probe”. At least **two participant profiles** must be added and selected before “Start Match” is enabled. Select an engine card and its Threads, Hash, pondering and engine-specific UCI options expand **inside that card**.
+4. The top bar is a **single settings row**: `EnginePK` followed by Engines / Match / Records / Board / Theme / Modules / System menus on the left; Games finished/total, phase badge and Start/Pause/Resume/Stop on the right. Settings popups never dim the background, do not block the rest of the menus, and their controls respond immediately.
+5. Finished games are filed under `records/red_win`, `records/black_win` and `records/draw` by result (the folders, formats and draw-record saving are configurable in Records).
+6. Scroll down the left sidebar for **Match History** and **Import & Cloud DB**. The old `enginepk-gui → enginepk CLI → UCI engines` caption has been removed from the top-right area.
+
+The board uses **Xiangqi-style file coordinates**: from Red's viewpoint the files are numbered 1–9 from right to left. The top edge uses Chinese numerals (`九 八 七 六 五 四 三 二 一`), while the bottom edge uses Arabic numerals (`9 8 7 6 5 4 3 2 1`). Chess-style a–i letters, Roman numerals and left-side 0–9 labels are not used.
+
+## Common settings
+
+Everything is stored in `config.json` and saved automatically after window changes.
+
+- **Match**: total games, rule set, base time, increment, move-time cap, **pondering**, swap colors each game.
+- **Records**: red-win / black-win / draw output folders, PGN/TXT/JSON formats, save draw records.
+- **System**: interface language (简体中文 / English / 日本語 / 한국어 / Tiếng Việt / ไทย / Русский) and prevent device sleep (only blocks idle automatic sleep; manual sleep and forced display-off are not blocked. Effective while the program runs; released when disabled or when exiting).
+- **Engines & Parameters (one card)**: add, re-probe, remove or select engines; each selected engine's Threads, Hash, pondering setting and all UCI-specific options are embedded in its own card and expand/collapse with the checkbox.
+
+### Automatic engine rule-option mapping
+
+When a probed engine has a rule enum option, these EnginePK rules select the following values automatically (case, hyphen and space variants are also normalized):
+
+| EnginePK rule | Common UCI value selected automatically |
+|---|---|
+| Chinese | `ChineseRule` / `Chinese` |
+| Asian | `AsianRule` / `Asian` |
+| TianTian | `SkyRule` / `TianTianRule` / `Sky` (for example Pikafish's `Repetition Rule` uses `SkyRule`) |
+| World | `WorldRule` / `World` |
+| Computer contest | `ComputerRule` / `Computer` |
+| No perpetual check | `AllowChase` |
+| No repetition ruling | `NoJudgement` / `NoJudgment` |
+
+Rule enum options are recognized when their name contains `rule` / `repetition` / `规则` / `棋规` / `重复`; if an engine has several candidates, the first matching enum wins. CLI `run` also synchronizes before starting, and the GUI reports the matched result in the notice bar. If no corresponding value exists, the engine's original setting is left untouched. This synchronization only changes the engine's search preference; EnginePK still adjudicates independently according to the selected simplified rule set.
+
+## The seven rule sets at a glance
+
+All are explicitly **simplified deterministic versions**, not certified official referees; complex cases such as perpetual chase of an unprotected piece, check-and-chase combinations and false-root cases are not fully implemented. See [docs/RULES.md](docs/RULES.md) for the detailed Chinese specification.
+
+| Rule (config code) | Main points |
+|---|---|
+| Chinese `chinese` | Third occurrence: perpetual check / check-chase loop > perpetual chase > idle; the heavier offender loses, equal responsibility is a draw. |
+| Asian `asian` | At the second occurrence one-sided perpetual check or chasing one fixed piece may be penalized; otherwise the third occurrence is a draw. |
+| **TianTian `tian_tian`** | One side's one-piece perpetual check is limited to 6 rounds, two pieces 12, three or more 18; chasing one fixed piece is limited to 6; one-piece check/chase alternation to 12 and multi-piece to 18; mutual 6 perpetual checks or mutual 6 chases of the same piece are a draw; perpetual check against perpetual chase forbids the checking side's move; a non-check/non-chase position drawn on its fifth occurrence; 400 total plies (200 rounds) is a draw. |
+| World `world` | Third occurrence: only pure perpetual check or chasing the same piece is penalized; mixed check/chase etc. allowed. |
+| Computer contest `computer` | Third occurrence: pure perpetual check > pure perpetual chase > mixed check/chase > idle; heavier offender loses, equal is a draw. |
+| No perpetual check `allow_chase` | At the second occurrence one-sided pure perpetual check may be penalized; other repetitions draw on the third occurrence. |
+| No repetition ruling `no_judgement` | No loop responsibility is judged; play continues until the 60-move natural rule or the safety ply limit. |
+
+Shared rules: checkmate or stalemate loses; 60 moves without capture is a draw (checks and replies beyond the tenth check per side are not counted); insufficient attacking material is a draw; default safety limit is 4000 plies. The TianTian rule is a simplified implementation based on Tencent's public rules/customer-support explanation; details of 6/12/18, same-piece chase, alternating check/chase, recalculation after capture and fivefold repetition are in [docs/RULES.md](docs/RULES.md) (Chinese).
+
+## Command line
+
+`enginepk.exe` sits next to the GUI (drop `.exe` on Linux/macOS):
+
+```powershell
+.\enginepk.exe --config .\my.json validate
+.\enginepk.exe --config .\my.json run --events human --games 4 --rule tian-tian
+```
+
+Global options: `--config <FILE>` selects the configuration (when omitted, `config.json` is searched in the current folder, the executable folder and the parent development folder in that order); `-h/--help`; `-V/--version`.
+
+| Subcommand | Purpose and arguments |
+|---|---|
+| `run` | Run a match using the configuration; options are listed below. |
+| `validate` | Validate configuration, engine paths, rules etc. and print the complete pairing order produced by the current `swap_colors_each_game`. |
+| `engines` | List configured engines, selected state, Threads/Hash and engine-specific option counts. |
+| `probe --path <EXE> [--arg <ARG>]… [--timeout-sec 15] [--json]` | Launch and probe a UCI engine's id and all options; `--json` prints versioned JSON. |
+| `init [--output <FILE>] [--force] [--engine <EXE>]…` | Generate a configuration. Without `--engine` the engine list is empty; repeated `--engine` entries register selected engines as absolute paths without copying the files. |
+| `mock-uci <simulator args>` | A UCI simulator for GUI demos and automated tests only — **not a chess engine** and never preconfigured. |
+
+`run` options (override values from the config):
+
+| Option | Meaning |
+|---|---|
+| `--events human\|jsonl` | Default `human`: Chinese terminal log. `jsonl`: one event per line, used by the window. In JSONL, `thinking.summary` carries NPS plus the Chinese PV, and `game_end.record_paths` lists every archive file for that game. |
+| `--games <N>` | Override total game count. |
+| `--rule <RULE>` | Override rule: `chinese`, `asian`, `tian-tian`, `world`, `computer`, `allow-chase`, `no-judgement`. |
+| `--game-time <SEC>` | Initial base time per side in seconds. |
+| `--increment <SEC>` | Increment per move in seconds; 0 means none. |
+| `--move-time <SEC>` | Hard per-move limit in seconds; 0 means the game clock is the only limit. |
+| `--ponder` | Force pondering on (native UCI ponder / ponderhit / stop flow); turn it off in the config or window instead. |
+| `--engines <ID,ID,...>` | Override participating engine IDs and order; affects pairing order and colours when swapping is disabled. |
+| `--fen <FEN>` | Override the starting position (six-field Xiangqi FEN for endgames/custom positions). |
+| `--max-plies <N>` | Override the safety ply limit (default 4000, reaching it is a draw). |
+| `--record-dir <DIR>` | Override the record root folder; automatically split into `red_win/black_win/draw` subfolders. |
+| `--record-formats <FORMATS>` | Comma-separated export formats, e.g. `pgn,json`; choose from `pgn,txt,json`. |
+| `--no-draw-records` | Do not save draw records (statistics only); by default draws are archived in the chosen formats too. |
+| `--flat-records` | Do not split by result; write every record directly into the output folder. |
+
+While `run` is active, type `pause`, `resume`, `stop` (or `quit`) and press Enter in the terminal; pondering also stops during a pause. Environment variables: `ENGINEPK_CLOUD_ENDPOINT` overrides the cloud database URL (default `http://www.chessdb.cn/chessdb.php`); `ENGINEPK_FONT` selects a custom UI font file. Detailed CLI help is available with `enginepk <subcommand> --help`.
+
+Engines in the configuration are always registered by the user; `engines: []` and `selected: []` are the empty defaults. Newer fields:
+
+```json
+"game": { "swap_colors_each_game": true, "rule": "chinese" },
+"ui": { "language": "zh-CN", "prevent_sleep": false }
+```
+
+Other fields (`record_formats`, `record_draws`, `record_dirs`, `ui.modules` etc.) are described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (Chinese) and [config.json](config.json).
+
+## Board and data
+
+- **Board coordinates**: Chinese numerals on the top edge, Arabic numerals on the bottom edge, both numbered from Red's right to left. The river labels “楚 河” and “汉 界” sit in the centre of the river band between ranks 4 and 5. During a game the board is read-only and follows CLI events; when idle you can click legal moves, edit positions, undo, reset or set/clear a custom starting position.
+- **Records**: PGN (ICCS plus Chinese annotations), TXT (Chinese-notation moves and start/end FEN), JSON (`enginepk.xiangqi.record/v1`, with per-move coordinates, Chinese notation and FEN). Draws are archived by default; the three user folders hold red wins, black wins and draws.
+- **Import**: PGN (multiple games, InitialFEN/FEN, comments and variations), JSON (records/arrays/FEN tables), FEN lists and TXT; list entries can load their initial or final position onto the board, and files can be dragged in.
+- **Cloud database**: query the current board or batch-query final positions from imported games (up to 32 per batch). Cloud scores use the side-to-move perspective; EnginePK converts them to Red's perspective as `score_red`, keeps only unbalanced positions with `|score_red| >= threshold`, and shows the best cloud move in Chinese notation. It filters existing positions only and never enumerates the whole database.
+
+## Build and verification
+
+```powershell
+cargo test
+cargo fmt --all -- --check
+cargo build --release --bins
+```
+
+- Automated tests: **48 passed, 1 ignored** (the live cloud test; it also passes when run separately, for 49 passing in total). Coverage includes seven rules (TianTian one-piece check loses on the seventh repetition, same-piece chase, chasing different pieces allowed, fivefold repetition draw, multi-piece limits etc.), automatic rule-option matching, fixed/swapped schedules, config defaults/validation, PGN/TXT/JSON records, import parsing, cloud score conversion, pondering/pause/abnormal-loss handling.
+- Verified by running the Windows release: empty-engine default window, single-row settings bar, the seven-rule dropdown and selection, adding an external engine and auto-selecting `ChineseRule` / switching to TianTian and auto-selecting `SkyRule`, clickable settings without dimming (pondering/theme/system sleep), board coordinates and river, real Pikafish one-move mate (`--rule tian-tian`) and full games (ponder hit, timeout loss, three-format archive), the integrated engine-and-parameters card and seven-language fonts.
+- Windows is the full test / window-run host. Linux `x86_64-unknown-linux-gnu` and macOS `x86_64-apple-darwin` pass `cargo check --bins` (the window was not launched on those systems). CI: [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+- Linux build packages (Ubuntu/Debian example): `build-essential pkg-config libgl1-mesa-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libwayland-dev libfontconfig1-dev fonts-noto-cjk`. On macOS install Xcode Command Line Tools; Apple Silicon should rebuild with `aarch64-apple-darwin`.
+
+## Automated GitHub Releases
+
+`.github/workflows/release.yml` runs on every `v*` tag push or manual `workflow_dispatch` (enter a tag such as `v0.1beta`):
+
+1. Six targets build and package in parallel: Windows x64, Windows ARM64, Linux x64, Linux ARM64, macOS Apple Silicon and macOS Intel. Windows artifacts are `.zip`; Linux/macOS artifacts are `.tar.gz`. Every archive contains both binaries, Chinese and English READMEs, the clean default config, icon, docs and samples.
+2. Windows x64, Linux x64 and macOS arm64 run the full `cargo test --locked --all-targets` suite first; the other targets are built natively or cross-compiled.
+3. After all builds succeed, `softprops/action-gh-release` creates the GitHub Release and uploads all six archives. The first version is tagged **`v0.1beta`** (Cargo SemVer `0.1.0-beta`).
+4. You can also trigger it from Actions → Release → Run workflow. Release page: <https://github.com/Gumingjie0312/EnginePK/releases>.
+
+## Boundaries and licenses
+
+- **No bundled engines**: the release contains no engine binaries or NNUE weights. Engines you add remain governed by their own licenses (for example Pikafish is GPL-3.0 and has NNUE weight terms).
+- **Simplified rules**: none of the rule sets, including TianTian, is a complete official referee or Tencent's official implementation. “Forced move” notices are replaced with direct loss and not every platform rule case is covered.
+- **Protocols and formats**: UCI only; records are PGN/TXT/JSON, not XQF; the cloud database is an external network service and a failed query does not affect local features.
+- **Cross-platform**: the prebuilt release is Windows x64 only; Linux/macOS build from source and were cross-checked here without launching a window. Preventing sleep on Linux needs `systemd-inhibit` available. The window needs an OpenGL driver.
+
+Source code is released under the [MIT License](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [docs/RULES.md](docs/RULES.md) for rule boundaries and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for architecture, events and extension points.

@@ -1,0 +1,62 @@
+{
+  "variant": "xiangqi",
+  "engines": [],
+  "selected": [],
+  "game": {
+    "total_games": 2,
+    "swap_colors_each_game": true,
+    "rule": "chinese",
+    "game_time_sec": 300,
+    "increment_sec": 2,
+    "move_time_sec": 0,
+    "ponder": false,
+    "startup_timeout_sec": 15,
+    "max_plies": 4000,
+    "record_formats": [
+      "pgn",
+      "txt",
+      "json"
+    ],
+    "record_draws": true,
+    "record_dirs": {
+      "red_win": "records/red_win",
+      "black_win": "records/black_win",
+      "draw": "records/draw"
+    }
+  },
+  "output_dir": "records",
+  "ui": {
+    "language": "zh-CN",
+    "theme": "ink",
+    "density": "comfortable",
+    "modules": [
+      {
+        "id": "engines",
+        "enabled": true,
+        "zone": "left"
+      },
+      {
+        "id": "board",
+        "enabled": true,
+        "zone": "main"
+      },
+      {
+        "id": "thoughts",
+        "enabled": true,
+        "zone": "main"
+      },
+      {
+        "id": "history",
+        "enabled": true,
+        "zone": "left"
+      },
+      {
+        "id": "records",
+        "enabled": true,
+        "zone": "left"
+      }
+    ],
+    "cloud_score_threshold": 150,
+    "prevent_sleep": false
+  }
+}
