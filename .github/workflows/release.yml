@@ -51,12 +51,12 @@ jobs:
             suffix: ''
             archive: enginepk-0.1beta-linux-arm64.tar.gz
           - name: macos-arm64
-            os: macos-14
+            os: macos-latest
             target: aarch64-apple-darwin
             suffix: ''
             archive: enginepk-0.1beta-macos-arm64.tar.gz
           - name: macos-x64
-            os: macos-14
+            os: macos-latest
             target: x86_64-apple-darwin
             suffix: ''
             archive: enginepk-0.1beta-macos-x64.tar.gz
