@@ -175,3 +175,4 @@ jobs:
             - 棋规是确定性的简化实现，并非官方完整裁判器；详见 `docs/RULES.md`。
             - Linux 包在 Ubuntu 上构建：x64 需要 glibc 2.35+，ARM64 需要 glibc 2.39+。macOS Intel 包在 Apple Silicon runner 上交叉编译。
             - 引擎、NNUE 权重和许可证均由用户自行提供；本项目为 MIT License。
+          files: artifacts/*
