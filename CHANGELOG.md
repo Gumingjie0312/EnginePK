@@ -19,6 +19,7 @@
 - **开局修复**：GUI 临时运行快照把相对开局库路径解析为绝对路径，避免把配置目录相对路径交给临时目录而找不到开局库；新增 GUI 快照下随机开局与相对开局库的端到端回归测试；修复思考事件合并丢失最后带 `info` 的事件（导致箭头/NPS 停在旧值或为空）。
 - **XQB / OBK 开局库导入**：新增 `rusqlite`（bundled SQLite）依赖；`.xqb` 读取标准 `book` 表并按 90 格局面位流键解码出合法 FEN（验证参考示例的完整局面键）；`.obk` 读取 `bhobk` 表、使用兼容的 Zobrist 表（`src/opening/obk_zobrist.rs`，初始局面键与公开已知值一致）从起始局面 BFS 遍历出所有可达开局，支持未加密的标准库与 `vkey` 的 INTEGER/REAL/文本形态。文件选择器增加 XQB/OBK 过滤；文本 FEN/moves 仍兼容。
 - **并行批次统一开局/随机种子**：`prepare_opening_with_seed_game` 按批首盘号取种子，同批所有对局共享同一个开局库条目或同一随机走法序列（同一 FEN，标签注明“本批统一”），下一批重新按批首抽取；顺序模式保持每盘按盘号抽取。两引擎与联赛共用此逻辑。
+- **发布流程**：`release.yml` 构建 Windows/Linux 四目标并直接发布 Release；macOS 两目标移入独立的 `release-macos.yml`（workflow_dispatch，可用时把 `.tar.gz/.dmg/SHA256SUMS-macos` 补传到已有 Release），不再因为 GitHub macOS runner 排队而阻塞 Windows/Linux Release。
 - **测试**：**96 项通过、2 项联网忽略**；新增 XQB 局面键解码与 SQLite 读取、OBK Zobrist 已知初始键与 BFS 遍历、并行批次共享随机开局单元测试，以及 `engine_flow` 中 `parallel_batch_shares_one_random_opening_and_next_batch_reseeds` 端到端测试；此前的联赛/并行提交/停止确认/设置页回归测试仍通过。
 
 ## 1.1.0 — 2026-12-21

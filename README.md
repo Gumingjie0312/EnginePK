@@ -183,10 +183,10 @@ cargo build --release --bins
 
 `.github/workflows/release.yml` 在推送 `v*` 标签或手动 `workflow_dispatch` 时运行（版本号自动从 `Cargo.toml` 读取，手动可填 `v1.2.0`）：
 
-1. 六个目标并行编译打包：Windows x64、Windows ARM64、Linux x64、Linux ARM64、macOS Apple Silicon、macOS Intel；Windows 为 `.zip`，Linux/macOS 同时提供 `.tar.gz`，Linux 额外构建 `.deb`（`dpkg-deb`）与 `.rpm`（`rpmbuild`），macOS 额外把 `EnginePK.app` 打进 `.dmg`（`hdiutil`）。每个包都含双可执行文件、中英文 README、默认配置、图标、文档和示例；`scripts/package-linux.sh`、`scripts/package-macos.sh` 可复现打包。
-2. 三个原生宿主（Windows x64 / Linux x64 / macOS arm64）先跑完整 `cargo test --locked --all-targets`；其余目标原生编译或交叉编译。
-3. 构建完成后由 `softprops/action-gh-release` 自动创建 GitHub Release 并上传全部归档、`.deb` / `.rpm` / `.dmg` 安装包与 `SHA256SUMS-<version>.txt` 校验文件。当前版本标签 **`v1.2.0`**（Cargo SemVer：`1.2.0`）；此前版本为 `v1.1.0`、`v1.0.0`、`v0.3.0`、`v0.2.0` 与首个公开测试版 `v0.1beta`（`0.1.0-beta`）。
-4. 也可在 GitHub 仓库页面 Actions → Release → Run workflow 手动触发。Release 页：<https://github.com/Gumingjie0312/EnginePK/releases>。
+1. `release.yml` 并行编译 Windows x64、Windows ARM64、Linux x64、Linux ARM64 四个目标：Windows 为 `.zip`，Linux 同时提供 `.tar.gz`，并额外构建 `.deb`（`dpkg-deb`）与 `.rpm`（`rpmbuild`）。每个包都含双可执行文件、中英文 README、默认配置、图标、文档和示例；`scripts/package-linux.sh` 可复现打包。
+2. Windows x64 与 Linux x64 先跑完整 `cargo test --locked --all-targets`；ARM64 目标原生或交叉编译。
+3. 构建完成后由 `softprops/action-gh-release` 自动创建 GitHub Release 并上传归档、`.deb` / `.rpm` 安装包与 `SHA256SUMS-<version>.txt` 校验文件。当前版本标签 **`v1.2.0`**（Cargo SemVer：`1.2.0`）；此前版本为 `v1.1.0`、`v1.0.0`、`v0.3.0`、`v0.2.0` 与首个公开测试版 `v0.1beta`（`0.1.0-beta`）。
+4. macOS Apple Silicon / Intel 由单独的 `Release macOS`（`workflow_dispatch`）工作流构建并把 `.tar.gz`、`.dmg`、`SHA256SUMS-macos-<version>.txt` 追加到已有 Release。这样 GitHub macOS runner 排队时不会阻塞 Windows / Linux 发布；runner 可用时在 Actions → Release macOS → Run workflow 填入标签（如 `v1.2.0`）即可补传。主 Release 仍可在 Actions → Release → Run workflow 或推送标签触发。Release 页：<https://github.com/Gumingjie0312/EnginePK/releases>。
 
 ## 边界与许可
 

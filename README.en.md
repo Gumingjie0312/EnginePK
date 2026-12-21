@@ -183,10 +183,10 @@ cargo build --release --bins
 
 `.github/workflows/release.yml` runs on every `v*` tag push or manual `workflow_dispatch` (the version is read from `Cargo.toml`; a tag such as `v1.2.0` can be entered for manual runs):
 
-1. Six targets build and package in parallel: Windows x64, Windows ARM64, Linux x64, Linux ARM64, macOS Apple Silicon and macOS Intel. Windows artifacts are `.zip`; Linux/macOS also ship `.tar.gz`; Linux additionally builds `.deb` (`dpkg-deb`) and `.rpm` (`rpmbuild`), and macOS additionally packs `EnginePK.app` into a `.dmg` (`hdiutil`). Every package contains both binaries, Chinese and English READMEs, the clean default config, icon, docs and samples; `scripts/package-linux.sh` and `scripts/package-macos.sh` reproduce the packaging.
-2. Windows x64, Linux x64 and macOS arm64 run the full `cargo test --locked --all-targets` suite first; the other targets are built natively or cross-compiled.
-3. After all builds succeed, `softprops/action-gh-release` creates the GitHub Release and uploads all archives, `.deb` / `.rpm` / `.dmg` packages and `SHA256SUMS-<version>.txt`. The current version is tagged **`v1.2.0`** (Cargo SemVer `1.2.0`); earlier versions are `v1.1.0`, `v1.0.0`, `v0.3.0`, `v0.2.0` and the first public beta `v0.1beta` (`0.1.0-beta`).
-4. You can also trigger it from Actions → Release → Run workflow. Release page: <https://github.com/Gumingjie0312/EnginePK/releases>.
+1. `release.yml` builds four targets in parallel: Windows x64, Windows ARM64, Linux x64 and Linux ARM64. Windows artifacts are `.zip`; Linux also ships `.tar.gz`, `.deb` (`dpkg-deb`) and `.rpm` (`rpmbuild`). Every package contains both binaries, Chinese and English READMEs, the clean default config, icon, docs and samples; `scripts/package-linux.sh` reproduces the packaging.
+2. Windows x64 and Linux x64 run the full `cargo test --locked --all-targets` suite first; ARM64 targets are built natively or cross-compiled.
+3. After all builds succeed, `softprops/action-gh-release` creates the GitHub Release and uploads the archives, `.deb` / `.rpm` packages and `SHA256SUMS-<version>.txt`. The current version is tagged **`v1.2.0`** (Cargo SemVer `1.2.0`); earlier versions are `v1.1.0`, `v1.0.0`, `v0.3.0`, `v0.2.0` and the first public beta `v0.1beta` (`0.1.0-beta`).
+4. macOS Apple Silicon / Intel are built by the separate `Release macOS` (`workflow_dispatch`) workflow, which appends `.tar.gz`, `.dmg` and `SHA256SUMS-macos-<version>.txt` to the existing Release. GitHub macOS runner queueing therefore no longer blocks Windows / Linux publishing; when a runner is available, run Actions → Release macOS → Run workflow with the tag (e.g. `v1.2.0`). The main release can still be triggered from Actions → Release → Run workflow or a tag push. Release page: <https://github.com/Gumingjie0312/EnginePK/releases>.
 
 ## Boundaries and licenses
 

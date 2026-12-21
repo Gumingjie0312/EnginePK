@@ -70,16 +70,6 @@ jobs:
             target: aarch64-unknown-linux-gnu
             suffix: ''
             archive_ext: tar.gz
-          - name: macos-arm64
-            os: macos-latest
-            target: aarch64-apple-darwin
-            suffix: ''
-            archive_ext: tar.gz
-          - name: macos-x64
-            os: macos-latest
-            target: x86_64-apple-darwin
-            suffix: ''
-            archive_ext: tar.gz
 
     steps:
       - name: Check out source
@@ -223,6 +213,8 @@ jobs:
             | macOS | Apple Silicon | `enginepk-${{ needs.meta.outputs.version }}-macos-arm64.tar.gz` · `enginepk-${{ needs.meta.outputs.version }}-macos-arm64.dmg` |
             | macOS | Intel | `enginepk-${{ needs.meta.outputs.version }}-macos-x64.tar.gz` · `enginepk-${{ needs.meta.outputs.version }}-macos-x64.dmg` |
             | 校验 / Checksums | — | `SHA256SUMS-${{ needs.meta.outputs.version }}.txt` |
+
+            > macOS 构建由单独的 `Release macOS`（workflow_dispatch）工作流在 GitHub macOS runner 可用时补传；Windows / Linux 发布不再被 macOS 排队阻塞。
 
             ### 安装 / Install
 

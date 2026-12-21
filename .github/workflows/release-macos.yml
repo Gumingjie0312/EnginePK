@@ -1,0 +1,90 @@
+name: Release macOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing GitHub Release tag to add macOS assets to (for example v1.2.0)'
+        required: true
+        default: 'v1.2.0'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: macOS ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - name: x64
+            os: macos-latest
+            target: x86_64-apple-darwin
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          key: ${{ matrix.target }}
+
+      - name: Read Cargo.toml version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | tr -d '\r' | head -n 1)"
+          test -n "$version"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Build release binaries
+        run: cargo build --locked --release --target ${{ matrix.target }} --bins --color never
+
+      - name: Assemble release archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          NAME: macos-${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          stage="stage/${NAME}"
+          rm -rf "$stage" release-out
+          mkdir -p "$stage" release-out
+          cp "target/${TARGET}/release/enginepk" "$stage/"
+          cp "target/${TARGET}/release/enginepk-gui" "$stage/"
+          cp README.md README.en.md LICENSE THIRD_PARTY_NOTICES.md config.json "$stage/"
+          cp -R assets docs samples "$stage/"
+          tar -czf "release-out/enginepk-${VERSION}-${NAME}.tar.gz" -C "$stage" .
+
+      - name: Build macOS .app inside a .dmg
+        shell: bash
+        env:
+          NAME: macos-${{ matrix.name }}
+        run: bash scripts/package-macos.sh "$VERSION" "$NAME" "stage/${NAME}" release-out
+
+      - name: Checksum macOS assets and attach to the existing release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          (cd release-out && sha256sum -- * > "SHA256SUMS-macos-${VERSION}.txt")
+          gh release view "$TAG" >/dev/null
+          gh release upload "$TAG" release-out/* --clobber
