@@ -190,7 +190,7 @@ fn serve_once(response: &'static str) -> String {
 
 #[test]
 fn check_from_url_handles_http_200_and_404_and_bad_json() {
-    let body = r#"{"tag_name":"v9.9.9","name":"EnginePK v9.9.9","html_url":"https://github.com/Gumingjie0312/EnginePK/releases/tag/v9.9.9","body":"future notes","published_at":"2026-12-21T00:00:00Z","prerelease":false,"draft":false,"assets":[{"name":"enginepk-9.9.9-windows-x64.zip","browser_download_url":"https://example.invalid/win.zip","size":1},{"name":"enginepk-9.9.9-linux-x64.tar.gz","browser_download_url":"https://example.invalid/linux.tgz","size":1}]}"#;
+    let body = r#"{"tag_name":"v9.9.9","name":"EnginePK v9.9.9","html_url":"https://github.com/Gumingjie0312/EnginePK/releases/tag/v9.9.9","body":"future notes","published_at":"2026-12-21T00:00:00Z","prerelease":false,"draft":false,"assets":[{"name":"enginepk-9.9.9-windows-x64.zip","browser_download_url":"https://example.invalid/win.zip","size":1},{"name":"enginepk-9.9.9-linux-x64.tar.gz","browser_download_url":"https://example.invalid/linux.tgz","size":1},{"name":"enginepk-9.9.9-macos-arm64.tar.gz","browser_download_url":"https://example.invalid/mac-arm.tgz","size":1},{"name":"enginepk-9.9.9-macos-x64.tar.gz","browser_download_url":"https://example.invalid/mac-x64.tgz","size":1}]}"#;
     let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
