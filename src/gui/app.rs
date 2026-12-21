@@ -487,9 +487,21 @@ fn file_label(path: &str) -> String {
         .unwrap_or_else(|| path.to_string())
 }
 
-/// 历史对局行里挑一个最适合预览的棋谱文件（优先 PGN，其次 JSON、TXT）。
+/// 历史对局行与下方“历史棋谱”列表共用同一份文件：先按归档列表的
+/// 最新修改顺序找对应文件（即下方列表点击“查看”会打开的那一份），再回退到扩展名偏好。
+fn preferred_history_record_path(paths: &[String], archives: &[ArchivedRecord]) -> Option<PathBuf> {
+    if let Some(record) = archives
+        .iter()
+        .find(|record| paths.iter().any(|path| Path::new(path) == record.path))
+    {
+        return Some(record.path.clone());
+    }
+    preferred_record_path(paths)
+}
+
+/// 历史对局行里挑一个最适合预览的棋谱文件（优先 JSON，其次 PGN、TXT）。
 fn preferred_record_path(paths: &[String]) -> Option<PathBuf> {
-    for extension in ["pgn", "json", "txt"] {
+    for extension in ["json", "pgn", "txt"] {
         if let Some(path) = paths.iter().find(|path| {
             Path::new(path)
                 .extension()
@@ -4889,17 +4901,20 @@ impl GuiApp {
                                         .small_button(i18n::t("查看", "View"))
                                         .on_hover_text(i18n::pick(
                                             format!(
-                                                "在窗口内打开并预览这盘棋的棋谱（可逐步回放）\n{}",
+                                                "与下方“历史棋谱”的查看相同：在窗口内打开并预览这盘棋的棋谱（可逐步回放）\n{}",
                                                 row.record_paths.join("\n")
                                             ),
                                             format!(
-                                                "Open the in-app record preview for this game (step through moves)\n{}",
+                                                "Same preview as Archived records below: open the in-app record preview for this game (step through moves)\n{}",
                                                 row.record_paths.join("\n")
                                             ),
                                         ))
                                         .clicked()
                                     {
-                                        if let Some(path) = preferred_record_path(&row.record_paths)
+                                        if let Some(path) = preferred_history_record_path(
+                                            &row.record_paths,
+                                            &self.archive_records,
+                                        )
                                         {
                                             preview_request = Some(path);
                                         }

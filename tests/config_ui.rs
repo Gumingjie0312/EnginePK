@@ -122,7 +122,9 @@ fn gui_run_snapshot_keeps_opening_mode_and_absolutizes_book_path() {
         random_plies: 6,
         seed: 987654321,
     };
-    let base = Path::new("D:/example/enginepk");
+    // 用系统临时目录构造绝对路径基：Windows 的 `D:/...` 在 Unix 上并不是绝对路径。
+    let base_buf = std::env::temp_dir().join("enginepk-config-ui-opening");
+    let base = base_buf.as_path();
     let snapshot = config.resolve(base).unwrap().to_config();
     // GUI 把快照写入临时目录；相对路径必须已按配置目录解析成绝对路径。
     let path = snapshot.game.opening.book_path.unwrap();

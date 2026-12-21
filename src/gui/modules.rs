@@ -3105,7 +3105,7 @@ impl GuiApp {
                     .strong()
                     .color(p.text_soft),
                 );
-                Self::draw_evaluation_chart(ui, view.evaluations.clone());
+                Self::draw_evaluation_chart(ui, view.evaluations.clone(), Some(step as u32 + 1));
                 // 找出相邻评估变化最大的转折点，提供“复盘跳转”。
                 if let Some((ply, swing)) = biggest_evaluation_swing(&view.evaluations) {
                     ui.horizontal_wrapped(|ui| {
@@ -3413,7 +3413,11 @@ impl GuiApp {
                     .strong()
                     .color(p.text_soft),
                 );
-                Self::draw_evaluation_chart(ui, self.evaluation_points.values().cloned().collect());
+                Self::draw_evaluation_chart(
+                    ui,
+                    self.evaluation_points.values().cloned().collect(),
+                    Some(self.last_moves.len() as u32 + 1),
+                );
             }
             let Some(stats) = self.match_stats.clone() else {
                 ui.add_space(4.0);
@@ -4592,7 +4596,11 @@ impl GuiApp {
     /// 双视角局势图：同一张图、同一组步数，同时画出红方视角与黑方视角两条
     /// 折线（互为镜像）。红线上扬=红优，蓝线（黑方视角）上扬=黑优；悬停查看
     /// 双方的评分、差值倍率与最佳着法。实时统计面板与棋谱复盘共用此函数。
-    pub(super) fn draw_evaluation_chart(ui: &mut Ui, points: Vec<crate::events::EvaluationPoint>) {
+    pub(super) fn draw_evaluation_chart(
+        ui: &mut Ui,
+        points: Vec<crate::events::EvaluationPoint>,
+        current_ply: Option<u32>,
+    ) {
         if points.is_empty() {
             return;
         }
@@ -4657,24 +4665,67 @@ impl GuiApp {
             FontId::proportional(9.5),
             p.jade,
         );
-        painter.text(
-            egui::pos2(rect.right() - 12.0, legend_y),
-            Align2::RIGHT_CENTER,
-            i18n::t("正值为该方占优", "positive = that side is better"),
-            FontId::proportional(9.0),
-            p.faint,
-        );
         let max_abs = points
             .iter()
             .map(|pt| pt.plot_value().abs())
             .fold(50.0_f64, f64::max)
             .max(100.0);
-        let max_ply = points.iter().map(|pt| pt.ply).max().unwrap_or(1).max(1) as f32;
+        let max_ply_u32 = points.iter().map(|pt| pt.ply).max().unwrap_or(1).max(1);
+        let max_ply = max_ply_u32 as f32;
+        // 当前局面沿图移动的竖针：当前盘用已走步数 + 1（与“记录评估时
+        // ply = last_moves.len() + 1”一致），复盘用回放步数 + 1，并夹在
+        // 已有点的范围；引擎尚未给出新分时仍可显示最近一步的分数。
+        let current_target = current_ply.map(|ply| ply.max(1).min(max_ply_u32));
+        let current_point = current_target.and_then(|target| {
+            points
+                .iter()
+                .filter(|point| point.ply <= target)
+                .max_by_key(|point| point.ply)
+                .or_else(|| points.iter().min_by_key(|point| point.ply.abs_diff(target)))
+        });
+        if let Some(point) = current_point {
+            let red = point.display_for(Color::Red);
+            let black = point.display_for(Color::Black);
+            let label = if rect.width() >= 430.0 {
+                i18n::pick(
+                    format!("当前分数 红方视角 {red} · 黑方视角 {black}"),
+                    format!("Current score  Red {red} · Black {black}"),
+                )
+            } else {
+                i18n::pick(
+                    format!("当前 {}", point.display()),
+                    format!("Now {}", point.display()),
+                )
+            };
+            painter.text(
+                egui::pos2(rect.right() - 12.0, legend_y),
+                Align2::RIGHT_CENTER,
+                label,
+                FontId::proportional(9.2),
+                p.amber,
+            );
+        } else {
+            painter.text(
+                egui::pos2(rect.right() - 12.0, legend_y),
+                Align2::RIGHT_CENTER,
+                i18n::t("正值为该方占优", "positive = that side is better"),
+                FontId::proportional(9.0),
+                p.faint,
+            );
+        }
         let x_for = |ply: f32| plot.left() + plot.width() * (ply / max_ply).clamp(0.0, 1.0);
         let y_for = |value: f64| {
             let frac = (value / max_abs).clamp(-1.0, 1.0) as f32;
             mid_y - frac * (plot.height() * 0.44)
         };
+        if let Some(target) = current_target {
+            let x = x_for(target as f32);
+            painter.line_segment(
+                [egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())],
+                Stroke::new(1.4_f32, p.amber.gamma_multiply(0.9)),
+            );
+            painter.circle_filled(egui::pos2(x, plot.top() + 1.5), 2.8, p.amber);
+        }
         let red_line: Vec<egui::Pos2> = points
             .iter()
             .map(|pt| egui::pos2(x_for(pt.ply as f32), y_for(pt.plot_value_for(Color::Red))))
@@ -4698,6 +4749,13 @@ impl GuiApp {
         for (red, black) in red_line.iter().zip(black_line.iter()) {
             painter.circle_filled(*red, 2.3, p.red_soft.gamma_multiply(0.85));
             painter.circle_filled(*black, 2.3, p.jade.gamma_multiply(0.85));
+        }
+        if let (Some(target), Some(point)) = (current_target, current_point) {
+            let x = x_for(target as f32);
+            let ry = y_for(point.plot_value_for(Color::Red));
+            let by = y_for(point.plot_value_for(Color::Black));
+            painter.circle_stroke(egui::pos2(x, ry), 4.3, Stroke::new(1.8_f32, p.red_soft));
+            painter.circle_stroke(egui::pos2(x, by), 4.3, Stroke::new(1.8_f32, p.jade));
         }
         // 左侧刻度 / 方向文字；图例在上方，不占用这些轴标签。
         painter.text(
