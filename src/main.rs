@@ -5,7 +5,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use enginepk::config::{AppConfig, EngineConfig, RecordDirs};
 use enginepk::engine::{probe_engine, EngineInfo};
 use enginepk::events::{GameResult, MatchEvent};
-use enginepk::match_runner::{run_match, Control};
+use enginepk::match_runner::{run_match_with_resume, Control, ResumeState};
 use enginepk::variant::xiangqi::Xiangqi;
 use enginepk::variant::{Color, RecordFormat, RuleSet};
 use std::collections::BTreeMap;
@@ -139,6 +139,10 @@ struct RunArgs {
     /// 关闭按结果分子目录，所有棋谱直接写入输出文件夹
     #[arg(long)]
     flat_records: bool,
+    /// 续赛：读取上次保存的续赛状态 JSON，跳过已完成的盘次并接着下完剩余对局
+    /// （窗口从任务存档生成该文件；一般无需手动填写）
+    #[arg(long, value_name = "FILE")]
+    resume: Option<PathBuf>,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -515,6 +519,19 @@ fn run_command(cli: &Cli, args: RunArgs) -> Result<()> {
     let (mut config, base_dir, _) = load_config(cli)?;
     apply_run_overrides(&mut config, &args)?;
     config.validate_structure().map_err(|e| anyhow!(e))?;
+    let resume_state: Option<ResumeState> = match &args.resume {
+        Some(path) => {
+            let text = fs::read_to_string(path)
+                .with_context(|| format!("无法读取续赛状态 {}", path.display()))?;
+            let state: ResumeState = serde_json::from_str(&text)
+                .with_context(|| format!("续赛状态 JSON 无效 {}", path.display()))?;
+            state
+                .validate(config.game.total_games)
+                .map_err(|e| anyhow!(e))?;
+            Some(state)
+        }
+        None => None,
+    };
     let rule_synced = enginepk::config::sync_rule_options(&mut config);
     let resolved = config.resolve(&base_dir).map_err(|e| anyhow!(e))?;
     let _ = resolved.schedule().map_err(|e| anyhow!(e))?;
@@ -570,7 +587,13 @@ fn run_command(cli: &Cli, args: RunArgs) -> Result<()> {
         eprintln!("控制：在终端输入 pause / resume / stop 后回车。");
     }
     let variant = Xiangqi;
-    let result = run_match(&variant, &resolved, event_tx, control_rx);
+    let result = run_match_with_resume(
+        &variant,
+        &resolved,
+        event_tx,
+        control_rx,
+        resume_state.as_ref(),
+    );
     let _ = printer.join();
     match result {
         Ok(summary) => {

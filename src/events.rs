@@ -48,7 +48,7 @@ impl GameResult {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineBrief {
     pub id: String,
     pub name: String,
@@ -95,7 +95,7 @@ pub struct SearchInfo {
     pub pv: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScoreRow {
     pub engine_id: String,
     pub name: String,

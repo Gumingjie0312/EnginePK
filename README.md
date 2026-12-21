@@ -7,9 +7,17 @@
 **跨平台中国象棋 UCI 引擎对战器：原生窗口 + 独立 CLI。**  
 英文名 **EnginePK**，中文名 **机斗**；Rust 原生窗口（Windows / Linux / macOS），不内置任何引擎。
 
+> 当前版本 **0.2.0** · 更新记录见 [CHANGELOG.md](CHANGELOG.md) · 全功能测试报告见 [docs/TEST_REPORT.md](docs/TEST_REPORT.md)。
+
 ![EnginePK 主界面：单行设置栏、空引擎列表、象棋编号棋盘](docs/screenshots/gui-main.png)
 
 ![真实对局的 NPS 与中文推测步（使用用户自行添加的外部引擎）](docs/screenshots/gui-thinking.png)
+
+![关闭软件后重新打开：顶部提示“继续上次对局”，历史对局、着法、棋盘与比分都已恢复](docs/screenshots/gui-resume-banner.png)
+
+![棋谱预览：逐步/自动回放，点击中文着法跳转，可把当前局面载入棋盘](docs/screenshots/gui-record-preview.png)
+
+![对局记录：完整着法可上下滚动，已完成对局逐条展开（含“查看”入口）](docs/screenshots/gui-history-list.png)
 
 ## 主要功能
 
@@ -18,6 +26,9 @@
 - **可读思考流**：显示 `NPS 1,234,567 · 推测步：炮二平五 马8进7 …` 中文纵线主变，不直接展示原始 UCI；原文保留在 JSONL `raw`。
 - **七套简化棋规**：中规、亚规、**天天象棋规则**、世规、程序竞赛规、只禁长将、不判循环。
 - **棋谱归档**：每盘可同时导出 PGN / TXT / JSON；红胜、黑胜、和棋分别写入用户指定的三个文件夹（和棋默认保存，可关闭）。
+- **续下上次对局**：对局进度实时保存到 `config.json` 同目录的 `match_session.json`。关闭软件再打开会恢复上次的对局记录、着法、棋盘与比分；未下完的任务会在主区域顶部提示，点“继续上次对局”即可沿用原任务的引擎、棋规、局时与棋谱目录，从下一盘接着下完剩余盘次。
+- **历史棋谱可打开预览**：“对局记录”里每盘都有“查看”按钮；左侧“历史棋谱”直接列出红胜 / 黑胜 / 和棋目录中的 PGN / JSON / TXT 文件。预览窗口显示红黑方、结果、终止原因与中文着法，可单步 / 自动回放、点击着法跳转，还能把当前局面载入棋盘。TXT 棋谱的中文纵线着法也会被解析出来回放。
+- **引擎显示名称可自定义**：添加引擎时填写的显示名称在探测完成后不会被引擎自报名称覆盖；引擎卡片上点“改名”可随时修改并保存到 `config.json`。
 - **主题与布局**：墨玉/夜蓝/朱砂/宣纸四主题、舒适/紧凑两密度；五个模块可独立开关并放到左栏/主区/右栏。左侧“引擎管理与参数”是**真正一体化的引擎卡片**：勾选某个引擎后，线程数、Hash、后台思考和全部 UCI 自带选项直接在该引擎卡片内部展开，不再有单独的“引擎参数”栏或下方重复卡片；默认把**对局记录、棋谱导入与云库**也放在左侧下方，右侧主区只保留对战控制台、棋盘、思考过程。仍可在“模块”菜单自由移动位置。
 - **多语言界面**：在“系统”菜单切换 **简体中文 / English / 日本語 / 한국어 / Tiếng Việt / ไทย / Русский**；核心界面词条已本地化，未覆盖的长说明在非中英语下回退英文。语言设置保存为 `ui.language`，切换即时生效并持久化；字体会自动加载系统中相应的 CJK/韩文/泰文/西里尔回退字体。
 - **新图标**：极简设计——圆角玉色底 + 一枚象牙色棋子圆环 + 一个金点，没有文字或多余装饰；已用于窗口/任务栏图标、顶栏标志以及本 README 与 [`assets/icon.png`](assets/icon.png)。
@@ -29,7 +40,7 @@
 
 ## 快速开始（Windows x64）
 
-1. 从 [GitHub Releases v0.1beta](https://github.com/Gumingjie0312/EnginePK/releases/tag/v0.1beta) 下载 `enginepk-0.1beta-windows-x64.zip`（Windows x64；或使用本地构建的 [`dist/`](dist/)）。
+1. 从 [GitHub Releases v0.2.0](https://github.com/Gumingjie0312/EnginePK/releases/tag/v0.2.0) 下载 `enginepk-0.2.0-windows-x64.zip`（Windows x64；或使用本地构建的 [`dist/`](dist/)）。
 2. 双击 `enginepk-gui.exe`。首次启动引擎列表为空；`enginepk-gui.exe` 与 `enginepk.exe` 请保持同目录。
 3. 点左侧“引擎管理与参数”面板中的“＋ 添加引擎”，选择你自备的中国象棋 **UCI** 引擎可执行文件并点“添加并探测”。至少添加/勾选 **2 个参赛档案** 后“开始对战”才启用；点亮某个引擎卡片后，线程数、Hash、后台思考和自带选项就在**这张卡片内部**直接展开。
 4. 顶部是**单行设置栏**：左起 `EnginePK` 与“引擎 / 对战 / 棋谱 / 棋盘 / 主题 / 模块 / 系统”菜单；右侧显示 **对局 已完成/总数**、**状态** 和 开始/暂停/继续/停止。设置面板不遮暗背景，可直接点其他菜单切换；面板内选项点击即时生效。
@@ -46,6 +57,7 @@
 - **棋谱**：红胜/黑胜/和棋三个输出目录、PGN/TXT/JSON 格式、保存和棋。
 - **系统**：界面语言（简体中文 / English / 日本語 / 한국어 / Tiếng Việt / ไทย / Русский）、阻止设备睡眠（只阻止空闲自动睡眠，不阻止手动睡眠/关屏；程序运行期间持续生效，退出或取消即释放）。
 - **引擎管理与参数（同一卡片）**：添加、重新探测、移除/勾选引擎；所选引擎的线程、Hash、后台思考与全部 UCI 自带选项内嵌在各自卡片里，随勾选即时展开或收起。
+- **对局记录（完整可滚动）**：当前盘的着法**全部保留**（不再只显示最近 28 步 / 截断 120 步），放在可滚动列表里默认跟到最新一着，向上滚动可回看更早着法；已完成对局逐条直接展开（最新在前，随侧栏滚动），每条包含双方、结果、步数、终止原因与“查看”按钮，不再被固定高度的小表格裁掉。
 
 ### 引擎规则选项自动映射
 
@@ -117,6 +129,7 @@
 | `--record-formats <FORMATS>` | 逗号分隔的导出格式，如 `pgn,json`；可选 `pgn,txt,json`。 |
 | `--no-draw-records` | 不保存和棋棋谱（只统计）；默认和棋也按格式归档。 |
 | `--flat-records` | 不按结果分子目录，全部直接写入输出目录。 |
+| `--resume <FILE>` | 续赛：读取续赛状态 JSON（已完成盘数、积分榜等），跳过已完成盘次，只下剩余对局并累计成绩。窗口的“继续上次对局”会自动生成该文件；一般无需手动填写。 |
 
 运行中可在终端输入 `pause` / `resume` / `stop`（或 `quit`）并回车，暂停期间后台思考也会停止。环境变量：`ENGINEPK_CLOUD_ENDPOINT` 覆盖云库地址（默认 `http://www.chessdb.cn/chessdb.php`）；`ENGINEPK_FONT` 指定窗口中文字体文件。CLI 的详细参数帮助也可用 `enginepk <子命令> --help` 查看。
 
@@ -133,7 +146,8 @@
 
 - **棋盘编号**：上沿中文数字、下沿阿拉伯数字，均按红方视角右起为一；河界文字“楚 河”“汉 界”位于第 4、5 横线之间河带中央。对局进行中棋盘只读并跟随 CLI 事件；空闲时可点击合法走子、摆棋、撤销、重置、设为/清除起始局面。
 - **棋谱**：PGN（ICCS + 中文注释）、TXT（中文排版的着法与起止 FEN）、JSON（`enginepk.xiangqi.record/v1`，逐着坐标/中文/FEN）。默认和棋也归档，用户三个目录分别保存红胜、黑胜、和棋。
-- **导入**：PGN（可多局、InitialFEN/FEN、注释/变着）、JSON（棋谱/数组/FEN 表）、FEN 列表、TXT；列表可加载初始或终局到棋盘，也可拖放文件。
+- **导入**：PGN（可多局、InitialFEN/FEN、注释/变着）、JSON（棋谱/数组/FEN 表）、FEN 列表、TXT（含中文纵线着法的机斗 TXT 棋谱会解析出完整着法）；列表可预览、加载初始或终局到棋盘，也可拖放文件。
+- **棋谱预览**：对局记录的“查看”、导入列表与“历史棋谱”的“查看”都会打开只读预览窗口：棋盘可逐步回放，中文着法可点击跳转，支持自动播放与“把当前局面载入棋盘”；不影响正在进行的对局。
 - **云库**：查询当前棋盘或批量查询导入局面（每批最多 32），云库分数按行棋方视角返回，EnginePK 换算为红方视角 `score_red`，只保留 `|score_red| ≥ 阈值` 的不平衡局面，并显示云库最佳着法的中文记谱。仅筛选已有局面，不遍历全库。
 
 ## 构建与验证
@@ -144,18 +158,18 @@ cargo fmt --all -- --check
 cargo build --release --bins
 ```
 
-- 自动化测试：**48 项通过、1 项忽略**（需联网的云库测试；单独运行也通过，合计 49 项通过）。包含 7 棋规（天天象棋单子长将第 7 次判负、长捉同一子、分捉多子允许、五次重复和、多子上限等）、规则选项自动匹配、每局交换开关的固定/交换编排、配置默认/校验、三类棋谱、导入解析、云库换算、后台思考/暂停/异常判负等。
+- 自动化测试：**59 项通过、1 项忽略**（需联网的云库测试；单独运行也通过，合计 60 项通过）。包含 7 棋规（天天象棋单子长将第 7 次判负、长捉同一子、分捉多子允许、五次重复和、多子上限等）、规则选项自动匹配、每局交换开关的固定/交换编排、配置默认/校验、三类棋谱、导入解析、云库换算、后台思考/暂停/异常判负，以及新增的续赛（`--resume` 只下剩余盘次、累计成绩/积分榜/计时与先后手一致）、任务存档读写与旧版临时目录棋谱找回、TXT 中文着法回放、棋谱预览与历史棋谱扫描等。
 - Windows 发布版已实际运行验证：默认空引擎界面、单行设置栏、七规下拉与选择、添加包外引擎并自动选 `ChineseRule`/切到天天象棋自动选 `SkyRule`、无变暗可点击设置面板（含后台思考/主题/系统睡眠开关）、棋盘编号/河界、真实皮卡鱼一步杀（`--rule tian-tian`）与整盘（后台思考命中、超时判负、三格式归档）等。
 - Windows 为主机全量测试/窗口实跑；Linux `x86_64-unknown-linux-gnu`、macOS `x86_64-apple-darwin` 通过 `cargo check --bins`（未在目标系统启动窗口）。CI 配置：[`.github/workflows/ci.yml`](.github/workflows/ci.yml)。
 - Linux 构建需 `build-essential pkg-config libgl1-mesa-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libwayland-dev libfontconfig1-dev fonts-noto-cjk`（Ubuntu/Debian 示例）。macOS 用 Xcode Command Line Tools；Apple Silicon 请用 `aarch64-apple-darwin` 重建。
 
 ## GitHub Releases 自动发布
 
-`.github/workflows/release.yml` 在推送 `v*` 标签或手动 `workflow_dispatch` 时运行（手动可填 `v0.1beta`）：
+`.github/workflows/release.yml` 在推送 `v*` 标签或手动 `workflow_dispatch` 时运行（手动可填 `v0.2.0`）：
 
 1. 六个目标并行编译打包：Windows x64、Windows ARM64、Linux x64、Linux ARM64、macOS Apple Silicon、macOS Intel；Windows 为 `.zip`，Linux/macOS 为 `.tar.gz`，每个包都含双可执行文件、中英文 README、默认配置、图标、文档和示例。
 2. 三个原生宿主（Windows x64 / Linux x64 / macOS arm64）先跑完整 `cargo test --locked --all-targets`；其余目标原生编译或交叉编译。
-3. 构建完成后由 `softprops/action-gh-release` 自动创建 GitHub Release 并上传全部六个包。首个版本标签为 **`v0.1beta`**（Cargo SemVer：`0.1.0-beta`）。
+3. 构建完成后由 `softprops/action-gh-release` 自动创建 GitHub Release 并上传全部六个包。当前版本标签 **`v0.2.0`**（Cargo SemVer：`0.2.0`）；首个公开测试版为 `v0.1beta`（`0.1.0-beta`）。
 4. 也可在 GitHub 仓库页面 Actions → Release → Run workflow 手动触发。Release 页：<https://github.com/Gumingjie0312/EnginePK/releases>。
 
 ## 边界与许可

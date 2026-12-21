@@ -18,8 +18,10 @@ Copy-Item -LiteralPath (Join-Path $root 'README.md') -Destination $dist
 Copy-Item -LiteralPath (Join-Path $root 'README.en.md') -Destination $dist
 Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination $dist
 Copy-Item -LiteralPath (Join-Path $root 'THIRD_PARTY_NOTICES.md') -Destination $dist
+Copy-Item -LiteralPath (Join-Path $root 'CHANGELOG.md') -Destination $dist
 Copy-Item -LiteralPath (Join-Path $root 'docs\RULES.md') -Destination (Join-Path $dist 'docs')
 Copy-Item -LiteralPath (Join-Path $root 'docs\ARCHITECTURE.md') -Destination (Join-Path $dist 'docs')
+Copy-Item -LiteralPath (Join-Path $root 'docs\TEST_REPORT.md') -Destination (Join-Path $dist 'docs')
 Get-ChildItem -LiteralPath (Join-Path $root 'docs\screenshots') -File -ErrorAction SilentlyContinue | ForEach-Object {
     Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $dist 'docs\screenshots')
 }
@@ -38,10 +40,10 @@ if (Test-Path -LiteralPath (Join-Path $root 'assets')) {
 
 $release = Join-Path $root 'release'
 New-Item -ItemType Directory -Force -Path $release | Out-Null
-$zip = Join-Path $release 'enginepk-0.1beta-windows-x64.zip'
+$zip = Join-Path $release 'enginepk-0.2.0-windows-x64.zip'
 if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
 $oldNames = @(
-    'enginepk-0.2.0-windows-x64.zip',
+    'enginepk-0.1beta-windows-x64.zip',
     'enginepk-0.1.0-windows-x64.zip',
     'jidou-0.1.0-windows-x64.zip'
 )

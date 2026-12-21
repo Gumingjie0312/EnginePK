@@ -15,7 +15,9 @@ pub mod gui;
 pub mod i18n;
 pub mod import;
 pub mod match_runner;
+pub mod record_view;
 pub mod schedule;
+pub mod session;
 pub mod variant;
 
 pub use config::{AppConfig, GameConfig, ResolvedConfig};

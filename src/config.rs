@@ -457,11 +457,19 @@ impl ResolvedConfig {
     }
 
     pub fn to_config(&self) -> AppConfig {
+        let mut game = self.game.clone();
+        // 运行快照会写到临时目录再交给 CLI；棋谱目录必须固化成绝对路径，
+        // 否则 CLI 会按快照所在临时目录解析相对路径，棋谱会落进 %TEMP%。
+        game.record_dirs = RecordDirs {
+            red_win: self.record_dirs.red_win.to_string_lossy().into_owned(),
+            black_win: self.record_dirs.black_win.to_string_lossy().into_owned(),
+            draw: self.record_dirs.draw.to_string_lossy().into_owned(),
+        };
         AppConfig {
             variant: self.variant.clone(),
             engines: self.engines.clone(),
             selected: self.selected.clone(),
-            game: self.game.clone(),
+            game,
             output_dir: self.output_dir.to_string_lossy().into_owned(),
             ui: self.ui.clone(),
         }

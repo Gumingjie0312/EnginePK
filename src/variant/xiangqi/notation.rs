@@ -121,3 +121,25 @@ pub fn move_notation(position: &XiangqiPosition, mv: XiangqiMove) -> String {
 pub fn piece_short_name(piece: Piece) -> &'static str {
     piece_name(piece.color, piece.kind)
 }
+
+/// 把中文纵线记谱（如“炮二平五”“马8进7”）解析为当前局面下的合法着法。
+///
+/// 实现方式是枚举当前行棋方的全部合法着法，与 [`move_notation`] 生成的规范记谱
+/// 逐一比较——因此“前/后/中”消歧与棋谱导出的写法完全一致；找不到或有歧义时
+/// 返回 `None`，不会猜测。
+pub fn parse_notation(position: &XiangqiPosition, text: &str) -> Option<XiangqiMove> {
+    let text = text.trim().trim_end_matches(['+', '#', '＋', '＃']);
+    if text.is_empty() {
+        return None;
+    }
+    let mut found = None;
+    for mv in position.legal_moves_for(position.side_to_move()) {
+        if move_notation(position, mv) == text {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(mv);
+        }
+    }
+    found
+}

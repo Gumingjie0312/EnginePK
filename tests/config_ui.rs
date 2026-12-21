@@ -219,3 +219,62 @@ fn module_normalization_and_ui_validation() {
         .unwrap_err()
         .contains("界面模块缺少"));
 }
+
+#[test]
+fn run_snapshot_bakes_record_dirs_to_absolute_paths() {
+    // 窗口会把运行快照写进 %TEMP%/enginepk/runs 再交给 CLI；快照里的相对棋谱目录
+    // 必须已经被解析成配置目录下的绝对路径，否则棋谱会落进临时目录。
+    let exe = std::env::current_exe()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let engine = |id: &str| {
+        json!({
+            "id": id,
+            "name": id,
+            "path": exe,
+            "threads": 1,
+            "hash_mb": 16
+        })
+    };
+    let config: AppConfig = serde_json::from_value(json!({
+        "engines": [engine("a"), engine("b")],
+        "selected": ["a", "b"],
+        "output_dir": "records",
+        "game": {
+            "record_dirs": {
+                "red_win": "records/red_win",
+                "black_win": "records/black_win",
+                "draw": "records/draw"
+            }
+        }
+    }))
+    .unwrap();
+    let base = Path::new("D:/example/enginepk");
+    let resolved = config.resolve(base).unwrap();
+    let snapshot = resolved.to_config();
+    let expected_red = base.join("records/red_win");
+    let expected_black = base.join("records/black_win");
+    let expected_draw = base.join("records/draw");
+    assert_eq!(Path::new(&snapshot.game.record_dirs.red_win), expected_red);
+    assert_eq!(
+        Path::new(&snapshot.game.record_dirs.black_win),
+        expected_black
+    );
+    assert_eq!(Path::new(&snapshot.game.record_dirs.draw), expected_draw);
+    assert!(Path::new(&snapshot.game.record_dirs.red_win).is_absolute());
+
+    // 快照写到任意临时目录后再被 CLI 读取：棋谱目录仍指向原来的安装目录。
+    let snapshot_base = Path::new("C:/Temp/enginepk/runs");
+    let again = snapshot.resolve(snapshot_base).unwrap();
+    assert_eq!(again.record_dirs.red_win, expected_red);
+    assert_eq!(again.record_dirs.black_win, expected_black);
+    assert_eq!(again.record_dirs.draw, expected_draw);
+    assert_eq!(again.output_dir, base.join("records"));
+
+    // 绝对棋谱目录原样保留。
+    let mut absolute = config.clone();
+    absolute.game.record_dirs.red_win = "E:/custom/win".into();
+    let snapshot = absolute.resolve(base).unwrap().to_config();
+    assert_eq!(snapshot.game.record_dirs.red_win, "E:/custom/win");
+}

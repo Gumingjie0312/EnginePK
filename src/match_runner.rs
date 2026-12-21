@@ -15,6 +15,7 @@ use crate::variant::{
     ClockState, Color, EndReason, GameView, RecordMeta, RuleSet, Variant, Verdict,
 };
 use chrono::Local;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -132,6 +133,54 @@ pub struct MatchSummary {
     pub elapsed_ms: u64,
 }
 
+/// 续赛状态：上一次对局任务已经完成的成绩。
+///
+/// 窗口把它写进一个 JSON 文件，再通过 `enginepk run --resume <FILE>` 交给命令行。
+/// 续赛沿用原配置（同一份总盘数/引擎顺序/先后手交换规则），跳过前
+/// `finished_games` 盘，只下剩余的盘次；盘号、积分榜、Progress 计数与总用时
+/// 都接着上次的累计值继续，不会从零开始。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResumeState {
+    /// 已经完成的盘数（下一盘是 finished_games + 1）。
+    pub finished_games: u32,
+    pub decided: u32,
+    pub draws: u32,
+    pub red_wins: u32,
+    pub black_wins: u32,
+    /// 已完成盘次导出的全部棋谱文件。
+    pub records: Vec<String>,
+    /// 已完成盘次的积分榜（按引擎 id 与本次参赛引擎对应）。
+    pub scoreboard: Vec<ScoreRow>,
+    /// 已完成盘次累计用时（毫秒）。
+    pub elapsed_ms: u64,
+}
+
+impl ResumeState {
+    /// 与本次运行的总盘数对照，拒绝明显不一致的续赛状态。
+    pub fn validate(&self, total_games: u32) -> Result<(), String> {
+        if self.finished_games > total_games {
+            return Err(format!(
+                "续赛状态有 {} 盘已完成，但本次总盘数只有 {} 盘",
+                self.finished_games, total_games
+            ));
+        }
+        if self.decided + self.draws != self.finished_games {
+            return Err(format!(
+                "续赛状态不一致：分胜负 {} + 和棋 {} 不等于已完成 {} 盘",
+                self.decided, self.draws, self.finished_games
+            ));
+        }
+        if self.red_wins + self.black_wins != self.decided {
+            return Err(format!(
+                "续赛状态不一致：红胜 {} + 黑胜 {} 不等于分胜负 {} 盘",
+                self.red_wins, self.black_wins, self.decided
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug)]
 struct GameOutcome {
     result: Option<GameResult>,
@@ -206,6 +255,24 @@ impl ScoreBook {
                 self.rows[red].points += 0.5;
                 self.rows[black].points += 0.5;
             }
+        }
+    }
+
+    /// 续赛：把已完成盘次的积分榜按引擎 id 写回新建的记分册。
+    /// 不属于本次参赛引擎的行会被忽略；缺失的引擎保持 0 分。
+    fn restore(&mut self, rows: &[ScoreRow]) {
+        for saved in rows {
+            let Some(&slot) = self.index.get(&saved.engine_id) else {
+                continue;
+            };
+            let row = &mut self.rows[slot];
+            row.games = saved.games;
+            row.wins = saved.wins;
+            row.losses = saved.losses;
+            row.draws = saved.draws;
+            row.points = saved.points;
+            row.red_games = saved.red_games;
+            row.black_games = saved.black_games;
         }
     }
 }
@@ -1664,6 +1731,18 @@ pub fn run_match<V: Variant>(
     event_tx: Sender<MatchEvent>,
     control_rx: Receiver<Control>,
 ) -> Result<MatchSummary, String> {
+    run_match_with_resume(variant, config, event_tx, control_rx, None)
+}
+
+/// 与 [`run_match`] 相同，但可以从上次中断的地方继续：`resume` 给出已完成盘次的
+/// 累计成绩，调度器跳过这些盘次，只下剩余的盘，并把累计值带入后续事件与总结。
+pub fn run_match_with_resume<V: Variant>(
+    variant: &V,
+    config: &ResolvedConfig,
+    event_tx: Sender<MatchEvent>,
+    control_rx: Receiver<Control>,
+    resume: Option<&ResumeState>,
+) -> Result<MatchSummary, String> {
     if config.variant != variant.id() {
         return Err(format!(
             "配置棋种 '{}' 与运行器棋种 '{}' 不一致",
@@ -1676,13 +1755,23 @@ pub fn run_match<V: Variant>(
     if selected_engines.len() < 2 {
         return Err("至少选择两个引擎才能开始对战".into());
     }
+    let total_games = config.game.total_games;
+    let skip_games = resume.map(|state| state.finished_games).unwrap_or(0);
+    if let Some(state) = resume {
+        state.validate(total_games)?;
+        if state.finished_games >= total_games {
+            return Err(format!(
+                "没有剩余对局可继续：已完成 {} / {} 盘",
+                state.finished_games, total_games
+            ));
+        }
+    }
     let initial_position = match config.game.initial_fen.as_deref() {
         Some(fen) => variant.parse_fen(fen)?,
         None => variant.initial_position(),
     };
     let initial_fen = variant.position_fen(&initial_position);
     let started = Instant::now();
-    let total_games = config.game.total_games;
     let schedule_summary: Vec<ScheduledSummary> = schedule
         .iter()
         .map(|game| ScheduledSummary {
@@ -1717,8 +1806,8 @@ pub fn run_match<V: Variant>(
     emit_between_games_status(
         &event_tx,
         MatchState::Initializing,
-        Some(1),
-        0,
+        Some(skip_games.saturating_add(1)),
+        skip_games,
         total_games,
         "正在准备引擎…",
     );
@@ -1729,9 +1818,25 @@ pub fn run_match<V: Variant>(
         ..Default::default()
     };
     let mut finished_games = 0u32;
+    if let Some(state) = resume {
+        // 续赛：把已完成盘次的累计成绩接上。
+        finished_games = state.finished_games;
+        summary.finished_games = state.finished_games;
+        summary.decided = state.decided;
+        summary.draws = state.draws;
+        summary.red_wins = state.red_wins;
+        summary.black_wins = state.black_wins;
+        summary.records = state.records.clone();
+        summary.elapsed_ms = state.elapsed_ms;
+        scorebook.restore(&state.scoreboard);
+    }
+    let base_elapsed_ms = summary.elapsed_ms;
     let mut aborted = false;
 
     for game in &schedule {
+        if game.number <= skip_games {
+            continue;
+        }
         if gate_between_games(
             &event_tx,
             &control_rx,
@@ -1790,7 +1895,8 @@ pub fn run_match<V: Variant>(
     summary.finished_games = finished_games;
     summary.aborted = aborted;
     summary.scoreboard = scorebook.rows;
-    summary.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    summary.elapsed_ms =
+        base_elapsed_ms.saturating_add(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
     if aborted {
         let _ = event_tx.send(MatchEvent::Status {
             state: MatchState::Stopping,

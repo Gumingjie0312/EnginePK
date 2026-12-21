@@ -17,6 +17,8 @@ GuiApp::start_match
   ├─ AppConfig::validate_structure + resolve（绝对引擎路径、三类棋谱目录、输出目录）
   ├─ 保存配置（原 config.json）
   ├─ 写运行快照 %TEMP%/enginepk/runs/run-<pid>-<id>.json（Windows；其他 OS std::env::temp_dir）
+  │    （ResolvedConfig::to_config 已把引擎路径与三类棋谱目录固化为绝对路径）
+  ├─ 新建任务存档 match_session.json（config.json 同目录）；事件到达时节流写入
   └─ 隐藏启动: enginepk run --config <snapshot> --events jsonl
                     stdin = piped  (pause / resume / stop)
                     stdout = JSONL MatchEvent → 读取线程 → GUI 事件应用
@@ -37,7 +39,10 @@ GuiApp::start_match
                   └─ Status(Finished|Stopping) → MatchEnd → 进程 exit(0)
 ```
 
-`GuiApp::poll_workers` 每帧 `try_recv` 工作线程消息，`poll_child` 用 `try_wait` 回收子进程，不阻塞 UI。`on_exit` 向 CLI 发 `stop`，最多等 700ms，再 kill，并删除临时快照。CLI 启动引擎子进程时 Windows 使用 `CREATE_NO_WINDOW`；Linux/macOS 直接 `Command`。
+`GuiApp::poll_workers` 每帧 `try_recv` 工作线程消息，`poll_child` 用 `try_wait` 回收子进程，不阻塞 UI。`on_exit` 先把任务存档写盘，再向 CLI 发 `stop`，最多等 700ms，再 kill，并删除临时快照。CLI 启动引擎子进程时 Windows 使用 `CREATE_NO_WINDOW`；Linux/macOS 直接 `Command`。
+
+**续赛**：窗口重新打开时读取 `match_session.json`，恢复历史对局、着法列表、积分榜、棋盘与统计；`status == active` 且 `finished_games < total_games` 时在主区域顶部显示“继续上次对局”提示条。点击后 `resume_last_match` 用存档里的配置快照 `resolve`，把 `MatchSession::resume_state()` 写成临时文件并启动 `enginepk run --config <snapshot> --resume <resume-state> --events jsonl`。CLI 的 `run_match_with_resume` 校验续赛状态、跳过前 `finished_games` 盘（`ScheduledGame.number` 与轮次/先后手保持不变），把已完成成绩写入 `ScoreBook` / `MatchSummary`，因此之后的 `Progress`、`MatchEnd`、盘号与用时的都是累计值。被中断的那一盘不发 `GameEnd`、不计成绩；续赛从下一盘开始。`status == completed` 时不再提示续赛；`abandon_session` 只把状态置为 `abandoned` 并保留已显示的历史与棋谱文件。
+**旧版临时棋谱找回**：旧版窗口把相对 `record_dirs` 交给了写在 `%TEMP%/enginepk/runs` 的快照，棋谱因此落在 `%TEMP%/enginepk/runs/records/{red_win,black_win,draw}`。`GuiApp::new` 调用 `session::recover_legacy_temp_records`（内部 `recover_records_from` 可测试）把其中 `.pgn/.txt/.json` 复制回当前配置的棋谱目录（不覆盖已存在文件）。
 
 ## 3. 核心模块
 
@@ -57,7 +62,7 @@ GuiApp::start_match
 
 - `board.rs`：90 格、FEN 校验、伪合法着、将军/将帅照面/牵制过滤、`apply_legal` 维护 rule60/回合；`pub(crate)` board 字段供 GUI 摆棋直接修改（写入前保留快照，切换模式/设起始时 FEN 校验）。
 - `rules.rs`：`classify_cycle` 输出 `Conduct`（中规用）与 `AsiaFinding`（亚规/世规用），`judge_cycle` 实现传统六套规则裁决表；`tian_tian_patterns` 从当前向前扫描至最近吃子，按稳定棋子 ID 统计连续将军/捉同一子及参与棋子（`TtKind::{PureCheck,PureChaseSame,AlternateCheckChase}`），`tt_verdict` 应用天天象棋的 6/12/18 回合、互长将/互长捉和棋、长将方禁招、五重复和、总 400 步等简化规则；`judge` 处理无合法着、子力不足、循环、自然限着。
-- `notation.rs`：中文纵线记谱。红方汉字数字、黑方阿拉伯数字；车/炮/兵/将直行进退写步数，马/相/仕斜行写到目标纵线番号（如 `马8进7`）；同线同兵种按前/中/后消歧，兵 4+ 用前/二/三/后。
+- `notation.rs`：中文纵线记谱。红方汉字数字、黑方阿拉伯数字；车/炮/兵/将直行进退写步数，马/相/仕斜行写到目标纵线番号（如 `马8进7`）；同线同兵种按前/中/后消歧，兵 4+ 用前/二/三/后。`parse_notation(position, text)` 通过枚举全部合法着法并比较规范记谱来解析中文记谱（找不到或有歧义返回 `None`），供 TXT 棋谱回放使用。
 - `record.rs`：`render_pgn`（ICCS + 中文注释）、`render_txt`（中文排版 + 中文着法表 + 起始/最终 FEN）、`render_json`（`schema: enginepk.xiangqi.record/v1`，逐着 ICCS/中文/FEN）。
 
 ### 3.3 `src/engine`
@@ -70,7 +75,7 @@ GuiApp::start_match
 
 ### 3.4 `src/match_runner.rs`
 
-- `run_match<V: Variant>(variant, &ResolvedConfig, Sender<MatchEvent>, Receiver<Control>) -> Result<MatchSummary,String>`。
+- `run_match<V: Variant>(variant, &ResolvedConfig, Sender<MatchEvent>, Receiver<Control>) -> Result<MatchSummary,String>`；`run_match_with_resume(..., resume: Option<&ResumeState>)` 在同样的总盘数/配对编排下跳过已完成盘次并累计成绩。`ResumeState { finished_games, decided, draws, red_wins, black_wins, records, scoreboard, elapsed_ms }` 可序列化，`validate(total_games)` 拒绝计数矛盾或已完成全部盘次的状态。CLI `run --resume <FILE>` 读取它。
 - 每盘 `GameSession` 拥有自己的 UCI 包通道/暂存队列、两个 `EngineSlot`、轨迹、时钟、搜索模式 `Idle/Pondering/Active`、预测着法、暂停状态。
 - 等待原语：
   - `wait_uciok`/`wait_readyok`：20ms 轮询控制输入，总截止时间 = 启动超时。
@@ -85,7 +90,7 @@ GuiApp::start_match
 
 ### 3.5 `src/config.rs` 与 `src/events.rs`
 
-- `AppConfig { variant, engines, selected, game, output_dir, ui }`；`GameConfig` 有 `record_formats`（默认全 3）、`record_draws`（默认 true）、`record_dirs {red_win, black_win, draw}`；`initial_fen` 可选。**`AppConfig::default()` / `default_for()` 不检测任何随包引擎**：`engines`、`selected` 均空；`enginepk init --engine` 或窗口才登记用户自备的引擎。发布脚本不复制引擎目录，`dist/` 无 `engines/`。
+- `AppConfig { variant, engines, selected, game, output_dir, ui }`；`GameConfig` 有 `record_formats`（默认全 3）、`record_draws`（默认 true）、`record_dirs {red_win, black_win, draw}`；`initial_fen` 可选。`ResolvedConfig::to_config()` 会把 `record_dirs` 固化为绝对路径——运行快照写在临时目录，若不固化，CLI 会把相对棋谱目录解析到临时目录。**`AppConfig::default()` / `default_for()` 不检测任何随包引擎**：`engines`、`selected` 均空；`enginepk init --engine` 或窗口才登记用户自备的引擎。发布脚本不复制引擎目录，`dist/` 无 `engines/`。
 - `GameConfig.swap_colors_each_game: bool` 默认 true：`ResolvedConfig::schedule()` 调 `build_schedule_with_swap`，同一对引擎下一次相遇时交换红黑；关闭后两侧始终为 `selected` 中靠前者执红。`build_schedule` 保留为默认交换行为。`UiConfig { language, theme, density, modules: Vec<ModulePref>, cloud_score_threshold, prevent_sleep }`；`language` 为 `zh-CN`/`en-US`/`ja-JP`/`ko-KR`/`vi-VN`/`th-TH`/`ru-RU`（默认 `zh-CN`）；`ModulePref { id, enabled, zone }`，`zone: left|main|right`。模块现为 **5 个**：`engines`（引擎管理与所选引擎参数一体化）、`board`、`thoughts`、`history`、`records`。默认布局：`engines`、`history`、`records` 在左侧栏，`board`、`thoughts` 在主区；`prevent_sleep=false`。`normalize_modules` 会移除旧 `parameters` 并把其 enabled 合并进 `engines`，补齐缺失/去重；`validate_structure` 校验。`RecordDirs` 在 `resolve(base_dir)` 解析为 `ResolvedRecordDirs { red_win: PathBuf, black_win: PathBuf, draw: PathBuf }`；`ResolvedConfig` 另带 `ui`。
 - `sync_rule_options(&mut AppConfig) -> Vec<RuleOptionSync>`：遍历引擎 `known_options`，找组合枚举选项（名称含 `rule` / `repetition` / `规则` / `棋规` / `重复`）且值集合含当前 `RuleSet` 的别名（如 `ChineseRule`、`AsianRule`、`SkyRule`/`TianTianRule`、`WorldRule`、`ComputerRule`、`AllowChase`、`NoJudgement`；匹配先去大小写/连字符/空格）。命中则把实际 `var` 原样写入 `EngineConfig.custom_options[option]`，返回变更供 GUI 提示；CLI `run` 在 resolve 前调用，GUI 在探测成功、切换棋规、开始前调用。无匹配值不动用户原设置。`Draw Rule`/`Rule60MaxPly` 等不会被误匹配（后者非 combo，前者无棋规别名）。
 - 模块标签：`engines` 引擎管理、`parameters` 引擎参数、`board` 棋盘、`thoughts` 思考过程、`history` 对局记录、`records` 棋谱导入与云库。
@@ -93,8 +98,8 @@ GuiApp::start_match
 
 ### 3.6 `src/import.rs`
 
-- `import_file(path) -> Result<Vec<ImportedPosition>, String>`，`ImportedPosition { source, index, name, result, start_fen, final_fen, moves }`；文件上限 16MB，UTF-8。
-- `.fen`/普通文本：逐行 FEN；`.txt` 机斗文本棋谱读取“起始局面（FEN）/最终局面（FEN）/结果”行，否则按 FEN 行。
+- `import_file(path) -> Result<Vec<ImportedPosition>, String>`，`ImportedPosition { source, index, name, result, start_fen, final_fen, moves, info: RecordInfo }`；文件上限 16MB，UTF-8。`RecordInfo` 携带红黑方、赛事、日期、终止原因、说明、棋规、结果文字等展示用元数据（可选）。
+- `.fen`/普通文本：逐行 FEN；`.txt` 机斗文本棋谱读取“起始局面（FEN）/最终局面（FEN）/结果”行并解析“着法（中文纵线记谱）”段落（每行用 `parse_notation` 解析为合法着法，遇到无法识别的记号停止），否则按 FEN 行。
 - `.json`：递归支持数组、`positions`、`games`/`records` 数组、单局对象（`initial_fen/start_fen/fen/final_fen` + `moves` 字符串或 `{iccs}`）+ FEN 字符串数组；应用合法 ICCS 着法到最终局面。
 - `.pgn`：词法扫描标签、`{}` 注释、`;` 行注释、嵌套变化括号、NAG、多行；按结果记号和下一个 `Event` 边界切分多局（`Game` 等前导标签不会误切）；`InitialFEN/FEN` 起始，`Result` 记录，仅应用合法 ICCS 四字符坐标，遇到非坐标/非法着停止推进并保留此前局面。无坐标但有 FEN 标签的 PGN 仍可导入为局面。
 - 未识别扩展名按内容依次尝试 JSON→PGN 或 FEN→TXT→PGN（启发式）。
@@ -114,6 +119,23 @@ GuiApp::start_match
 - `sleep.rs`：`SleepGuard { active, child }`；`set(true)` 在 Windows 调用 `SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED)`，macOS 启动 `caffeinate -i -w <pid>`，Linux 启动 `systemd-inhibit --what=idle:sleep --who=EnginePK --why=... --mode=block sleep infinity`；`set(false)` 用 `ES_CONTINUOUS` 恢复或 kill/wait 子进程，`Drop` 自动释放。GUI 启动时若配置 `ui.prevent_sleep=true` 则启用，系统菜单切换即时生效。
 - `theme.rs`：`Palette` 结构（含 board/thought 专用色），四套 `palette(name)`，全局 `CURRENT` + `p()`；`apply_theme(ctx,name,density)` 重建 egui 样式；CJK 字体按 Win/macOS/Linux 候选与 `ENGINEPK_FONT` 环境变量加载。`card()` 使用当前调色板。
 - `platform.rs`：`rfd::FileDialog` 跨平台选择引擎可执行文件、单个/多个棋谱文件、文件夹。
+- **显示名称 / 续赛 / 历史 / 预览（本次增强）**：
+  - 引擎显示名称：`confirm_add_engine` 仅当输入框为空或是文件名原样预填（`typed_name == stem`）时才把 id 放进 `auto_name_ids`；`handle_probe_result` 只对该集合内的引擎采用自报名称（且自报名为空时不覆盖）。引擎卡片的“改名”编辑 `rename_engine: Option<(id, draft)>`，保存写回 `EngineConfig.name` 并移出 `auto_name_ids`。
+  - 任务存档：`session: Option<MatchSession>`、`session_dirty`、`last_session_save`。`apply_event` 在 Status/MatchStart/GameStart/MovePlayed/Progress 标脏，在 GameEnd/MatchEnd 立即 `save_session_now()`；`update` 每 0.6s 节流写盘，`on_exit`/`finalize_run` 再写一次。`restore_session` 还原历史、着法、棋盘、统计与当前盘；`resume_banner`（主区顶部）→ `resume_last_match` → `launch_run(snapshot, Some(ResumeState))`。`MatchSession.current_game` 保存完整 `moves`（`MoveChip` 增加 `uci`，不再有 120 步截断）与 `board_fen`。续赛运行时 `resuming=true`，`MatchEvent::MatchStart` 不再清空已恢复的历史/统计。
+  - 历史显示：`history_card` 的着法列表改为独立可滚动 `ScrollArea`（`stick_to_bottom(true)`、`max_height(150)`），**全部着法**按回合两列显示；已完成对局取消 6 列 `Grid` + 150px 内嵌滚动，改为逐条卡片式条目（`#盘号 / 结果 / 步数 / 查看 / 红黑方 / 终止原因 · 说明`）直接展开在侧栏中，随侧栏外层滚动。
+  - 预览：`preview: Option<RecordPreview { views: Vec<RecordView>, view_index, step, opened_from, auto_play, last_tick }>`；`record_preview_window` 是 `egui::Window`，用 `draw_board_canvas_inner(..., allow_input=false, max_cell)` 只读绘制；有 `⏮ ◀ ▶ ⏭`、自动播放（`update` 中每 650ms 前进一步）、可点击的中文着法表格、“把当前局面载入棋盘”（`load_board_position`）与“关闭预览”。`draw_board_canvas` 现在只是 `draw_board_canvas_inner(..., true, 42.0)` 的包装。
+  - 历史棋谱与导入：`refresh_archive_records` 调 `record_view::scan_record_dirs` 扫三个棋谱目录（去重、修改时间新在前）；`records_module` 的导入列表每项加“预览”，并新增“历史棋谱”列表（刷新 + 查看）；`history_card` 的“查看”按 PGN→JSON→TXT 选文件，`open_record_file` 找不到原路径时按文件名在 `archive_records` 中找回；`current_initial_fen` 记录当前盘起始 FEN 供存档还原。
+
+### 3.9 `src/session.rs`
+
+- `MatchSession { version, status: active|completed|abandoned, config: AppConfig, total_games, finished_games, decided, draws, red_wins, black_wins, elapsed_ms, records, scoreboard, history: Vec<SessionGameRow>, current_game: Option<SessionCurrentGame>, saved_at }`，`#[serde(default)]` 向后兼容；`load` 对缺失/空文件返回 `Ok(None)`、损坏返回 `Err`（GUI 提示但保留原文件），`save` 先写 `.tmp` 再 rename，`delete` 容忍不存在；`sanitized` 修正越界计数；`can_resume()/remaining_games()/next_game_number()/resume_state()`。
+- `SessionMove { ply, side, uci, notation, check }`、`SessionCurrentGame { game, round, total_games, red, black, initial_fen, moves, clocks_ms, board_fen, ended }`、`SessionGameRow`。
+- `resolve_record_dir(base_dir, raw)`；`recover_legacy_temp_records(base_dir, game)` → `recover_records_from(legacy_root, base_dir, game)`（测试用后者指定目录）。
+
+### 3.10 `src/record_view.rs`
+
+- `RecordView { title, source, name, index, red, black, result, result_label, termination, detail, date, event, rule, initial_fen, final_fen, moves, notations, positions }`：`from_imported(&ImportedPosition)` 用 `apply_legal` 重放合法 ICCS 着法并生成 `positions`（长度 = moves + 1）与中文 `notations`；`from_file(path)` 支持多局（返回 `Vec<RecordView>`）；`step_count()/position_at(step)/last_move_at(step)`。
+- `ArchivedRecord { path, file_name, category, modified, size }` 与 `scan_record_dirs(&[(label, &Path)])`：只收 `.pgn/.txt/.json`，同文件去重（扁平目录模式），修改时间新在前。
 
 ## 4. JSONL 事件契约
 
@@ -145,6 +167,8 @@ GameStart/MovePlayed ──sync_board_from_fen──▶ board_position / board_h
                                            └─▶ draw_board_canvas 每帧绘制（live 时控件只读）
 用户点击棋子/目标格 ──handle_board_click──▶ 合法着则 apply_legal，或摆棋直接改 board
 导入文件 ──import::import_file──▶ imported_positions[] ──初始/终局──▶ load_board_position
+              └─ RecordView::from_imported ─▶ record_preview_window（只读回放，不污染主棋盘）
+对局记录 / 历史棋谱“查看” ──RecordView::from_file──▶ record_preview_window
 云库按钮 ──start_cloud_query──▶ 工作线程 cloud::query_positions ──CloudFinished──▶ cloud_results[]
                                                   └─ 按 |score_red| >= ui.cloud_score_threshold 过滤展示
 云库结果“载入棋盘” ──load_board_position──▶ 棋盘可编辑 ──设为起始局面──▶ game.initial_fen

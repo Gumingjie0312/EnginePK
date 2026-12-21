@@ -650,8 +650,11 @@ impl GuiApp {
         }
     }
 
-    fn dir_picker_row(ui: &mut Ui, label: &str, value: &mut String) -> bool {
+    /// 返回 (文本是否被编辑, 是否点了“选择…”)。
+    /// 文本编辑同样要算作 changed，否则每帧从 config 克隆出来的临时值会把输入丢掉。
+    fn dir_picker_row(ui: &mut Ui, label: &str, value: &mut String) -> (bool, bool) {
         let mut clicked = false;
+        let mut edited = false;
         ui.horizontal(|ui| {
             ui.allocate_ui_with_layout(
                 Vec2::new(88.0, 24.0),
@@ -660,14 +663,16 @@ impl GuiApp {
                     ui.label(RichText::new(label).size(11.5).color(theme::p().muted));
                 },
             );
-            ui.add(
-                egui::TextEdit::singleline(value)
-                    .desired_width(430.0)
-                    .hint_text(i18n::t(
-                        "输出文件夹（相对 config.json 所在目录）",
-                        "Output folder (relative to config.json)",
-                    )),
-            );
+            edited |= ui
+                .add(
+                    egui::TextEdit::singleline(value)
+                        .desired_width(430.0)
+                        .hint_text(i18n::t(
+                            "输出文件夹（相对 config.json 所在目录）",
+                            "Output folder (relative to config.json)",
+                        )),
+                )
+                .changed();
             if ui
                 .add(secondary_button(i18n::t("选择…", "Choose…"), 68.0))
                 .clicked()
@@ -675,7 +680,7 @@ impl GuiApp {
                 clicked = true;
             }
         });
-        clicked
+        (edited, clicked)
     }
 
     fn menu_records(&mut self, ui: &mut Ui) {
@@ -694,25 +699,31 @@ impl GuiApp {
         );
         ui.add_space(6.0);
         ui.add_enabled_ui(!locked, |ui| {
-            if Self::dir_picker_row(
+            let (edited, picked) = Self::dir_picker_row(
                 ui,
                 i18n::t("红胜文件夹", "Red-win folder"),
                 &mut game.record_dirs.red_win,
-            ) {
+            );
+            changed |= edited;
+            if picked {
                 choose = Some(0);
             }
-            if Self::dir_picker_row(
+            let (edited, picked) = Self::dir_picker_row(
                 ui,
                 i18n::t("黑胜文件夹", "Black-win folder"),
                 &mut game.record_dirs.black_win,
-            ) {
+            );
+            changed |= edited;
+            if picked {
                 choose = Some(1);
             }
-            if Self::dir_picker_row(
+            let (edited, picked) = Self::dir_picker_row(
                 ui,
                 i18n::t("和棋文件夹", "Draw folder"),
                 &mut game.record_dirs.draw,
-            ) {
+            );
+            changed |= edited;
+            if picked {
                 choose = Some(2);
             }
             ui.add_space(5.0);
@@ -1349,6 +1360,7 @@ impl GuiApp {
             .show(ui, |ui| {
                 ui.set_max_width(outer_width);
                 ui.set_width(outer_width);
+                self.resume_banner(ui);
                 self.transport_strip(ui);
                 let ids: Vec<String> = self
                     .config
@@ -1364,6 +1376,95 @@ impl GuiApp {
                 }
                 ui.add_space(14.0);
             });
+    }
+
+    /// 主区域顶部的“继续上次对局”提示条：有未下完的任务存档时显示。
+    fn resume_banner(&mut self, ui: &mut Ui) {
+        if self.running.is_some() || self.is_locked() || !self.session_can_resume() {
+            return;
+        }
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let finished = session.finished_games;
+        let total = session.total_games;
+        let remaining = session.remaining_games();
+        let saved_at = session.saved_at.clone();
+        let next_game = session.next_game_number();
+        let p = theme::p();
+        let mut resume = false;
+        let mut abandon = false;
+        egui::Frame::new()
+            .fill(p.amber_dim)
+            .stroke(Stroke::new(1.0_f32, p.amber))
+            .corner_radius(10.0)
+            .inner_margin(egui::Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(i18n::t("上次对局未完成", "Unfinished match"))
+                            .size(13.0)
+                            .strong()
+                            .color(p.amber),
+                    );
+                    ui.label(
+                        RichText::new(i18n::pick(
+                            format!(
+                                "已完成 {finished} / {total} 盘，还剩 {remaining} 盘。继续后从第 {next_game} 盘开始；被中断的那一盘未计入成绩。"
+                            ),
+                            format!(
+                                "{finished} / {total} games finished, {remaining} remaining. Resume starts from game {next_game}; the interrupted game was not counted."
+                            ),
+                        ))
+                        .size(11.5)
+                        .color(p.text_soft),
+                    );
+                    if !saved_at.is_empty() {
+                        ui.label(
+                            RichText::new(format!("· {saved_at}"))
+                                .size(10.5)
+                                .color(p.muted),
+                        );
+                    }
+                });
+                ui.add_space(5.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(primary_button(
+                            i18n::t("继续上次对局", "Resume last match"),
+                            116.0,
+                        ))
+                        .on_hover_text(i18n::t(
+                            "沿用上次任务的引擎、棋规、局时与棋谱目录，接着下完剩余盘次",
+                            "Continue the remaining games with the saved engines, rules, clocks and record folders",
+                        ))
+                        .clicked()
+                    {
+                        resume = true;
+                    }
+                    if ui
+                        .add(secondary_button(
+                            i18n::t("放弃续赛", "Discard resume"),
+                            86.0,
+                        ))
+                        .on_hover_text(i18n::t(
+                            "不再提示继续；已导出的棋谱文件不会被删除",
+                            "Stop offering to resume; exported record files are kept",
+                        ))
+                        .clicked()
+                    {
+                        abandon = true;
+                    }
+                });
+            });
+        ui.add_space(8.0);
+        if resume {
+            self.resume_last_match();
+        }
+        if abandon {
+            self.abandon_session();
+        }
     }
 
     fn thoughts_module(&mut self, ui: &mut Ui) {
@@ -1681,6 +1782,9 @@ impl GuiApp {
         let mut query_batch = false;
         let mut load_import: Option<(usize, bool)> = None;
         let mut load_cloud: Option<usize> = None;
+        let mut preview_import: Option<usize> = None;
+        let mut preview_archive: Option<usize> = None;
+        let mut refresh_archive = false;
         let mut threshold = self.config.ui.cloud_score_threshold;
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1802,6 +1906,107 @@ impl GuiApp {
                                     }
                                     if ui.small_button("初始").on_hover_text("把初始局面载入棋盘").clicked() {
                                         load_import = Some((index, false));
+                                    }
+                                    if ui
+                                        .small_button(i18n::t("预览", "View"))
+                                        .on_hover_text(i18n::t(
+                                            "在窗口内打开并预览这局棋谱，可逐步回放",
+                                            "Open the record preview and step through the moves",
+                                        ))
+                                        .clicked()
+                                    {
+                                        preview_import = Some(index);
+                                    }
+                                });
+                            });
+                        }
+                    });
+            }
+            ui.add_space(5.0);
+            ui.separator();
+            ui.add_space(3.0);
+            // ── 历史棋谱：直接扫描配置的棋谱目录，无需先导入即可打开预览 ──
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(i18n::t("历史棋谱", "Archived records"))
+                        .size(13.5)
+                        .strong()
+                        .color(p.text),
+                );
+                ui.label(
+                    RichText::new(i18n::pick(
+                        format!("棋谱目录中找到 {} 份", self.archive_records.len()),
+                        format!("{} files in record folders", self.archive_records.len()),
+                    ))
+                    .size(10.5)
+                    .color(p.faint),
+                );
+                if ui
+                    .small_button(i18n::t("刷新", "Refresh"))
+                    .on_hover_text(i18n::t(
+                        "重新扫描“棋谱”菜单配置的红胜 / 黑胜 / 和棋文件夹",
+                        "Rescan the Red-win / Black-win / Draw folders from the Records menu",
+                    ))
+                    .clicked()
+                {
+                    refresh_archive = true;
+                }
+            });
+            ui.label(
+                RichText::new(i18n::t(
+                    "来自“棋谱”菜单里配置的红胜 / 黑胜 / 和棋文件夹；点“查看”即可在窗口内打开预览（PGN / JSON / TXT），无需先导入。",
+                    "Files in the Red-win / Black-win / Draw folders configured under the Records menu. Click “View” to open the in-app preview (PGN / JSON / TXT) without importing first.",
+                ))
+                .size(10.5)
+                .color(p.faint),
+            );
+            if self.archive_records.is_empty() {
+                ui.label(
+                    RichText::new(i18n::t(
+                        "暂无历史棋谱。对局结束后导出的棋谱会出现在这里。",
+                        "No archived records yet. Records exported after a game will appear here.",
+                    ))
+                    .size(11.0)
+                    .color(p.muted),
+                );
+            } else {
+                ScrollArea::vertical()
+                    .id_salt("enginepk_archive_list")
+                    .max_height(144.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        for (index, record) in self.archive_records.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("[{}]", record.category))
+                                        .size(10.5)
+                                        .color(p.jade),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(truncate_chars(&record.file_name, 30))
+                                            .size(11.0)
+                                            .color(p.text_soft),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(format!(
+                                    "{}\n{}\n{} 字节",
+                                    record.file_name,
+                                    record.path.display(),
+                                    record.size
+                                ));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .small_button(i18n::t("查看", "View"))
+                                        .on_hover_text(i18n::t(
+                                            "在窗口内打开并预览这份历史棋谱",
+                                            "Open this archived record in the in-app preview",
+                                        ))
+                                        .clicked()
+                                    {
+                                        preview_archive = Some(index);
                                     }
                                 });
                             });
@@ -1975,6 +2180,338 @@ impl GuiApp {
         }
         if let Some(index) = load_cloud {
             self.load_cloud_result(index);
+        }
+        if refresh_archive {
+            self.refresh_archive_records();
+        }
+        if let Some(index) = preview_import {
+            self.open_imported_preview(index);
+        }
+        if let Some(index) = preview_archive {
+            if let Some(path) = self
+                .archive_records
+                .get(index)
+                .map(|record| record.path.clone())
+            {
+                self.open_record_file(&path);
+            }
+        }
+    }
+
+    // ───────────────────────── 棋谱预览窗口 ─────────────────────────
+
+    /// 棋谱预览窗口：显示红黑方、结果与终止原因，逐步回放棋盘与中文记谱。
+    /// 只读预览，不修改主棋盘/正在进行的对局；可把当前预览局面载入棋盘。
+    pub(super) fn record_preview_window(&mut self, ctx: &egui::Context) {
+        let Some(mut preview) = self.preview.take() else {
+            return;
+        };
+        let p = theme::p();
+        let mut open = true;
+        let mut close_requested = false;
+        let mut load_to_board: Option<String> = None;
+        let view_count = preview.views.len();
+        egui::Window::new(format!(
+            "{} · {}",
+            i18n::t("棋谱预览", "Record preview"),
+            // 标题过长会把 egui 窗口撑得比屏幕还宽；窗口内另有完整文件名（悬停可见）。
+            truncate_chars(&preview.opened_from, 22)
+        ))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .default_width(620.0)
+        .default_height(760.0)
+        .min_width(480.0)
+        .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, 14.0))
+        .frame(theme::card())
+        .show(ctx, |ui| {
+            ui.set_width(600.0);
+            ui.horizontal_wrapped(|ui| {
+                let view = preview.view();
+                ui.label(
+                    RichText::new(format!("{}  vs  {}", view.red, view.black))
+                        .size(14.0)
+                        .strong()
+                        .color(p.text),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "{}  {}",
+                        view.result_label,
+                        if view.result.is_empty() {
+                            String::new()
+                        } else {
+                            format!("({})", view.result)
+                        }
+                    ))
+                    .size(12.5)
+                    .strong()
+                    .color(p.jade),
+                );
+                if !view.termination.is_empty() {
+                    ui.label(
+                        RichText::new(format!("· {}", view.termination))
+                            .size(11.5)
+                            .color(p.text_soft),
+                    );
+                }
+            });
+            if view_count > 1 {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(i18n::pick(
+                            format!("文件内第 {} / {} 局", preview.view_index + 1, view_count),
+                            format!("Game {} / {} in file", preview.view_index + 1, view_count),
+                        ))
+                        .size(11.0)
+                        .color(p.muted),
+                    );
+                    if ui
+                        .add_enabled(preview.view_index > 0, egui::Button::new("◀"))
+                        .clicked()
+                    {
+                        preview.view_index -= 1;
+                        preview.step = 0;
+                        preview.auto_play = false;
+                    }
+                    if ui
+                        .add_enabled(preview.view_index + 1 < view_count, egui::Button::new("▶"))
+                        .clicked()
+                    {
+                        preview.view_index += 1;
+                        preview.step = 0;
+                        preview.auto_play = false;
+                    }
+                });
+            }
+            let view = preview.view().clone();
+            let mut meta_parts: Vec<String> = Vec::new();
+            if !view.event.is_empty() {
+                meta_parts.push(view.event.clone());
+            }
+            if !view.date.is_empty() {
+                meta_parts.push(view.date.clone());
+            }
+            if !view.rule.is_empty() {
+                meta_parts.push(view.rule.clone());
+            }
+            if !meta_parts.is_empty() {
+                ui.label(
+                    RichText::new(meta_parts.join(" · "))
+                        .size(10.8)
+                        .color(p.muted),
+                );
+            }
+            if !view.detail.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("说明：{}", view.detail))
+                            .size(10.8)
+                            .color(p.muted),
+                    )
+                    .wrap(),
+                );
+            }
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+            // 棋盘（只读预览）
+            let step = preview.step.min(view.step_count());
+            let position = view.position_at(step);
+            let last_move = view.last_move_at(step);
+            let board_width = ui.available_width();
+            ui.horizontal(|ui| {
+                ui.add_space(((board_width - 400.0) * 0.5).max(0.0));
+                Self::draw_board_canvas_inner(ui, position, None, &[], last_move, false, 34.0);
+            });
+            ui.add_space(4.0);
+            // 回放控制
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(step > 0, egui::Button::new("⏮"))
+                    .on_hover_text(i18n::t("起始局面", "Starting position"))
+                    .clicked()
+                {
+                    preview.step = 0;
+                    preview.auto_play = false;
+                }
+                if ui
+                    .add_enabled(step > 0, egui::Button::new("◀"))
+                    .on_hover_text(i18n::t("上一步（←）", "Previous move (←)"))
+                    .clicked()
+                {
+                    preview.step = step.saturating_sub(1);
+                    preview.auto_play = false;
+                }
+                if ui
+                    .add_enabled(
+                        preview.auto_play,
+                        egui::Button::new(i18n::t("⏸ 暂停", "⏸ Pause")),
+                    )
+                    .clicked()
+                {
+                    preview.auto_play = false;
+                }
+                if ui
+                    .add_enabled(
+                        !preview.auto_play && step < view.step_count(),
+                        egui::Button::new(i18n::t("▶ 自动播放", "▶ Auto play")),
+                    )
+                    .clicked()
+                {
+                    preview.auto_play = true;
+                    preview.last_tick = None;
+                    if preview.step >= view.step_count() {
+                        preview.step = 0;
+                    }
+                }
+                if ui
+                    .add_enabled(step < view.step_count(), egui::Button::new("▶"))
+                    .on_hover_text(i18n::t("下一步（→）", "Next move (→)"))
+                    .clicked()
+                {
+                    preview.step = (step + 1).min(view.step_count());
+                    preview.auto_play = false;
+                }
+                if ui
+                    .add_enabled(step < view.step_count(), egui::Button::new("⏭"))
+                    .on_hover_text(i18n::t("终局局面", "Final position"))
+                    .clicked()
+                {
+                    preview.step = view.step_count();
+                    preview.auto_play = false;
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "{} {step} / {}",
+                        i18n::t("步数", "Ply"),
+                        view.step_count()
+                    ))
+                    .size(11.5)
+                    .color(p.text_soft),
+                );
+                if step > 0 {
+                    if let Some(notation) = view.notations.get(step - 1) {
+                        ui.label(
+                            RichText::new(format!("{} {}", i18n::t("当前着：", "Move:"), notation))
+                                .size(11.5)
+                                .strong()
+                                .color(p.amber),
+                        );
+                    }
+                }
+            });
+            preview.clamp_step();
+            let step = preview.step;
+            ui.add_space(4.0);
+            // 预览操作按钮放在靠上位置，屏幕较矮时也无需滚动即可点到。
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(secondary_button(
+                        i18n::t("把当前局面载入棋盘", "Load position to board"),
+                        156.0,
+                    ))
+                    .on_hover_text(i18n::t(
+                        "把预览中这一步之后的局面载入主棋盘，可继续摆棋/走棋",
+                        "Load the previewed position onto the main board for free play or editing",
+                    ))
+                    .clicked()
+                {
+                    load_to_board = Some(preview.view().position_at(step).to_fen());
+                }
+                if ui
+                    .add(secondary_button(i18n::t("关闭预览", "Close"), 84.0))
+                    .clicked()
+                {
+                    close_requested = true;
+                }
+                ui.label(
+                    RichText::new(truncate_chars(&preview.view().source, 44))
+                        .size(10.0)
+                        .color(p.faint),
+                )
+                .on_hover_text(&preview.view().source);
+            });
+            // 中文记谱列表（可点击跳到该着之后）
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(i18n::t("着法（点击跳到该步）", "Moves (click to jump)"))
+                        .size(11.5)
+                        .strong()
+                        .color(p.text_soft),
+                );
+            });
+            if view.step_count() == 0 {
+                ui.label(
+                    RichText::new(i18n::t(
+                        "这份棋谱没有可回放的着法（只有局面/FEN）。",
+                        "This record has no replayable moves (position/FEN only).",
+                    ))
+                    .size(11.0)
+                    .color(p.muted),
+                );
+            } else {
+                let notations = view.notations.clone();
+                let total = notations.len();
+                ScrollArea::vertical()
+                    .id_salt("record_preview_moves")
+                    .auto_shrink([false, false])
+                    .max_height(130.0)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::Grid::new("record_preview_moves_grid")
+                            .num_columns(3)
+                            .spacing([10.0, 2.0])
+                            .show(ui, |ui| {
+                                let mut index = 0usize;
+                                while index < total {
+                                    ui.label(
+                                        RichText::new(format!("{}.", index / 2 + 1))
+                                            .size(11.0)
+                                            .monospace()
+                                            .color(p.faint),
+                                    );
+                                    let red_selected = step == index + 1;
+                                    if ui
+                                        .selectable_label(
+                                            red_selected,
+                                            RichText::new(&notations[index]).size(12.0),
+                                        )
+                                        .clicked()
+                                    {
+                                        preview.step = index + 1;
+                                        preview.auto_play = false;
+                                    }
+                                    if index + 1 < total {
+                                        let black_selected = step == index + 2;
+                                        if ui
+                                            .selectable_label(
+                                                black_selected,
+                                                RichText::new(&notations[index + 1]).size(12.0),
+                                            )
+                                            .clicked()
+                                        {
+                                            preview.step = index + 2;
+                                            preview.auto_play = false;
+                                        }
+                                    } else {
+                                        ui.label("");
+                                    }
+                                    ui.end_row();
+                                    index += 2;
+                                }
+                            });
+                    });
+            }
+        });
+        if let Some(fen) = load_to_board {
+            let label = preview.view().title.clone();
+            self.load_board_position(&fen, format!("来自棋谱预览：{label}"));
+            // 载入棋盘后关闭预览，避免遮挡主界面。
+            self.preview = None;
+        } else if open && !close_requested {
+            self.preview = Some(preview);
         }
     }
 }

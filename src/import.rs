@@ -3,6 +3,7 @@
 //! 导入结果只产出规范 FEN 与合法 ICCS 着法序列，不依赖窗口；可在 CLI、
 //! 自动化测试或以后其它前端中复用。
 
+use crate::variant::xiangqi::notation::parse_notation;
 use crate::variant::xiangqi::{XiangqiMove, XiangqiPosition, INITIAL_FEN};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -23,6 +24,22 @@ pub struct ImportedPosition {
     pub final_fen: String,
     /// 实际成功应用的 ICCS/UCI 着法。
     pub moves: Vec<String>,
+    /// 棋谱自带的展示用元数据（红黑方、赛事、终止原因等）；纯局面条目为空。
+    pub info: RecordInfo,
+}
+
+/// 棋谱文件里的展示用元数据。全部可选：FEN 局面或第三方棋谱可能没有这些信息。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecordInfo {
+    pub event: Option<String>,
+    pub date: Option<String>,
+    pub red: Option<String>,
+    pub black: Option<String>,
+    pub termination: Option<String>,
+    pub detail: Option<String>,
+    pub rule: Option<String>,
+    /// “红胜 / 黑胜 / 和棋”之类的结果文字。
+    pub result_label: Option<String>,
 }
 
 impl ImportedPosition {
@@ -66,6 +83,7 @@ fn import_fen_lines(text: &str, source: &Path) -> Result<Vec<ImportedPosition>, 
                 start_fen: fen.clone(),
                 final_fen: fen,
                 moves: Vec::new(),
+                info: RecordInfo::default(),
             });
         }
     }
@@ -73,6 +91,95 @@ fn import_fen_lines(text: &str, source: &Path) -> Result<Vec<ImportedPosition>, 
         return Err("没有找到有效的 FEN 行".into());
     }
     Ok(out)
+}
+
+fn text_fragment(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+pub fn result_label_from_code(code: &str) -> Option<String> {
+    match code.trim() {
+        "1-0" | "红胜" => Some("红胜".into()),
+        "0-1" | "黑胜" => Some("黑胜".into()),
+        "1/2-1/2" | "和棋" => Some("和棋".into()),
+        _ => None,
+    }
+}
+
+fn txt_record_info(text: &str) -> RecordInfo {
+    let mut info = RecordInfo::default();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("赛事：") {
+            info.event = text_fragment(Some(rest));
+        } else if let Some(rest) = trimmed.strip_prefix("日期：") {
+            info.date = text_fragment(Some(rest));
+        } else if let Some(rest) = trimmed.strip_prefix("红方：") {
+            info.red = text_fragment(Some(rest));
+        } else if let Some(rest) = trimmed.strip_prefix("黑方：") {
+            info.black = text_fragment(Some(rest));
+        } else if let Some(rest) = trimmed.strip_prefix("终止：") {
+            if info.termination.is_none() {
+                // “超时判负（time_forfeit）” → “超时判负”
+                let label = rest.split(['（', '(']).next().unwrap_or(rest);
+                info.termination = text_fragment(Some(label));
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("说明：") {
+            info.detail = text_fragment(Some(rest));
+        } else if let Some(rest) = trimmed.strip_prefix("棋规：") {
+            info.rule = text_fragment(Some(rest));
+        } else if let Some(rest) = trimmed.strip_prefix("结果：") {
+            if info.result_label.is_none() {
+                let label = rest.split(['（', '(']).next().unwrap_or(rest);
+                info.result_label = text_fragment(Some(label));
+            }
+        }
+    }
+    info
+}
+
+/// 读取机斗 TXT 棋谱“着法（中文纵线记谱）”段落：逐行把中文记谱解析为合法着法。
+/// 返回 (ICCS 着法列表, 重放后的最终局面 FEN)。遇到无法识别的记号即停止推进。
+fn parse_txt_moves(text: &str, start_fen: &str) -> (Vec<String>, Option<String>) {
+    let Ok(mut board) = XiangqiPosition::from_fen(start_fen) else {
+        return (Vec::new(), None);
+    };
+    let mut moves = Vec::new();
+    let mut in_moves = false;
+    'lines: for line in text.lines() {
+        let trimmed = line.trim();
+        if !in_moves {
+            if trimmed.starts_with("着法") {
+                in_moves = true;
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("最终局面") || trimmed.starts_with("结果：") {
+            break;
+        }
+        for token in trimmed.split_whitespace() {
+            if is_move_number(token) {
+                continue;
+            }
+            let Some(mv) = parse_notation(&board, token) else {
+                break 'lines;
+            };
+            match board.apply_legal(mv) {
+                Ok(next) => {
+                    moves.push(mv.to_string());
+                    board = next;
+                }
+                Err(_) => break 'lines,
+            }
+        }
+    }
+    (moves, Some(board.to_fen()))
 }
 
 fn import_txt(text: &str, source: &Path) -> Result<Vec<ImportedPosition>, String> {
@@ -90,25 +197,27 @@ fn import_txt(text: &str, source: &Path) -> Result<Vec<ImportedPosition>, String
         let start_fen = start
             .or_else(|| end.clone())
             .ok_or("TXT 中没有有效的 FEN")?;
-        let final_fen = end.unwrap_or_else(|| start_fen.clone());
+        let info = txt_record_info(text);
+        let (moves, replayed_final) = parse_txt_moves(text, &start_fen);
+        let final_fen = if moves.is_empty() {
+            end.unwrap_or_else(|| start_fen.clone())
+        } else {
+            replayed_final.unwrap_or_else(|| end.unwrap_or_else(|| start_fen.clone()))
+        };
         return Ok(vec![ImportedPosition {
             source: source.to_string_lossy().into_owned(),
             index: 1,
             name: format!("{} · TXT 棋谱", stem_of(source)),
-            result: text.lines().find_map(|line| {
-                line.trim()
-                    .strip_prefix("结果：")
-                    .and_then(|rest| rest.split('（').next())
-                    .map(|label| match label.trim() {
-                        "红胜" => "1-0".to_string(),
-                        "黑胜" => "0-1".to_string(),
-                        "和棋" => "1/2-1/2".to_string(),
-                        other => other.to_string(),
-                    })
+            result: info.result_label.as_deref().map(|label| match label {
+                "红胜" => "1-0".to_string(),
+                "黑胜" => "0-1".to_string(),
+                "和棋" => "1/2-1/2".to_string(),
+                other => other.to_string(),
             }),
             start_fen,
             final_fen,
-            moves: Vec::new(),
+            moves,
+            info,
         }]);
     }
     import_fen_lines(text, source)
@@ -181,6 +290,18 @@ fn game_from_json(value: &Value, source: &Path, index: usize) -> Option<Imported
         .get("result")
         .and_then(Value::as_str)
         .and_then(normalize_result);
+    let get_text = |key: &str| text_fragment(object.get(key).and_then(Value::as_str));
+    let info = RecordInfo {
+        event: get_text("event"),
+        date: get_text("date"),
+        red: get_text("red"),
+        black: get_text("black"),
+        termination: get_text("termination"),
+        detail: get_text("detail"),
+        rule: get_text("rule"),
+        result_label: get_text("result_label")
+            .or_else(|| result.as_deref().and_then(result_label_from_code)),
+    };
     Some(ImportedPosition {
         source: source.to_string_lossy().into_owned(),
         index,
@@ -189,6 +310,7 @@ fn game_from_json(value: &Value, source: &Path, index: usize) -> Option<Imported
         start_fen,
         final_fen,
         moves: applied,
+        info,
     })
 }
 
@@ -222,6 +344,7 @@ fn collect_json_positions(
                     start_fen: fen.clone(),
                     final_fen: fen,
                     moves: Vec::new(),
+                    info: RecordInfo::default(),
                 });
             }
         }
@@ -252,6 +375,7 @@ fn collect_json_positions(
                         start_fen: fen.clone(),
                         final_fen: fen,
                         moves: Vec::new(),
+                        info: RecordInfo::default(),
                     });
                 }
             }
@@ -381,16 +505,32 @@ fn finish_pgn_game(
         .get("Event")
         .map(|event| format!("{} · {}", stem_of(source), event))
         .unwrap_or_else(|| stem_of(source));
+    let tag_text = |key: &str| text_fragment(tags.get(key).map(String::as_str));
+    let result = tags
+        .get("Result")
+        .and_then(|result| normalize_result(result));
+    let info = RecordInfo {
+        event: tag_text("Event"),
+        date: tag_text("Date"),
+        red: tag_text("Red"),
+        black: tag_text("Black"),
+        termination: tag_text("Termination"),
+        detail: tag_text("Detail").or_else(|| tag_text("Annotation")),
+        rule: tag_text("GameRule"),
+        result_label: tag_text("Result")
+            .as_deref()
+            .and_then(result_label_from_code)
+            .or_else(|| result.as_deref().and_then(result_label_from_code)),
+    };
     Some(ImportedPosition {
         source: source.to_string_lossy().into_owned(),
         index,
         name,
-        result: tags
-            .get("Result")
-            .and_then(|result| normalize_result(result)),
+        result,
         start_fen,
         final_fen: board.to_fen(),
         moves,
+        info,
     })
 }
 

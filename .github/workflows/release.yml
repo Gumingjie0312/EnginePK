@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to create (for example v0.1beta)'
+        description: 'Release tag to create (for example v0.2.0)'
         required: true
-        default: 'v0.1beta'
+        default: 'v0.2.0'
         type: string
 
 permissions:
@@ -34,32 +34,32 @@ jobs:
             os: windows-latest
             target: x86_64-pc-windows-msvc
             suffix: .exe
-            archive: enginepk-0.1beta-windows-x64.zip
+            archive: enginepk-0.2.0-windows-x64.zip
           - name: windows-arm64
             os: windows-11-arm
             target: aarch64-pc-windows-msvc
             suffix: .exe
-            archive: enginepk-0.1beta-windows-arm64.zip
+            archive: enginepk-0.2.0-windows-arm64.zip
           - name: linux-x64
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             suffix: ''
-            archive: enginepk-0.1beta-linux-x64.tar.gz
+            archive: enginepk-0.2.0-linux-x64.tar.gz
           - name: linux-arm64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             suffix: ''
-            archive: enginepk-0.1beta-linux-arm64.tar.gz
+            archive: enginepk-0.2.0-linux-arm64.tar.gz
           - name: macos-arm64
             os: macos-latest
             target: aarch64-apple-darwin
             suffix: ''
-            archive: enginepk-0.1beta-macos-arm64.tar.gz
+            archive: enginepk-0.2.0-macos-arm64.tar.gz
           - name: macos-x64
             os: macos-latest
             target: x86_64-apple-darwin
             suffix: ''
-            archive: enginepk-0.1beta-macos-x64.tar.gz
+            archive: enginepk-0.2.0-macos-x64.tar.gz
 
     steps:
       - name: Check out source
@@ -145,30 +145,35 @@ jobs:
           prerelease: true
           generate_release_notes: true
           body: |
-            ## EnginePK 0.1beta
+            ## EnginePK 0.2.0
 
-            首个公开测试版。原生窗口 + 独立 CLI，不内置任何引擎；请自备至少两个中国象棋 UCI 引擎并在左侧“引擎管理与参数”中添加。
+            0.1beta 之后的首个稳定版。重点修复：引擎显示名称被探测覆盖；关闭重开后无法继续上次对局（新增 `match_session.json` 任务存档与 `enginepk run --resume`）；历史棋谱无法打开预览（新增“查看”/历史棋谱列表/预览窗口，TXT 中文着法可回放）；对局记录显示不全、无法向上滚动；棋谱被写进 `%TEMP%`；以及“棋谱”设置中文件夹文本框不保存输入。
 
             ### 下载 / Downloads
 
             | 平台 | 架构 | 文件 |
             |---|---|---|
-            | Windows | x64 | `enginepk-0.1beta-windows-x64.zip` |
-            | Windows | ARM64 | `enginepk-0.1beta-windows-arm64.zip` |
-            | Linux | x64 | `enginepk-0.1beta-linux-x64.tar.gz` |
-            | Linux | ARM64 | `enginepk-0.1beta-linux-arm64.tar.gz` |
-            | macOS | Apple Silicon | `enginepk-0.1beta-macos-arm64.tar.gz` |
-            | macOS | Intel | `enginepk-0.1beta-macos-x64.tar.gz` |
+            | Windows | x64 | `enginepk-0.2.0-windows-x64.zip` |
+            | Windows | ARM64 | `enginepk-0.2.0-windows-arm64.zip` |
+            | Linux | x64 | `enginepk-0.2.0-linux-x64.tar.gz` |
+            | Linux | ARM64 | `enginepk-0.2.0-linux-arm64.tar.gz` |
+            | macOS | Apple Silicon | `enginepk-0.2.0-macos-arm64.tar.gz` |
+            | macOS | Intel | `enginepk-0.2.0-macos-x64.tar.gz` |
 
-            ### First public beta
+            ### Highlights
 
-            Native desktop window + standalone CLI for Xiangqi UCI engine matches. No engine binaries or NNUE weights are bundled; add two UCI engines of your own. Includes seven simplified rule sets, TianTian rules, pondering, per-game color swap, automatic engine rule-option matching, match records (PGN/TXT/JSON), cloud-database filtering, seven interface languages and release-ready docs.
+            - 引擎显示名称可自定义并在探测后保留；引擎卡片支持“改名”。
+            - 关闭重开后恢复上次对局记录并可“继续上次对局”，只下剩余盘次并累计成绩。
+            - 历史棋谱（PGN / JSON / TXT）可在窗口内打开预览、逐步/自动回放、载入棋盘。
+            - 对局记录完整着法可滚动回看，已完成对局逐条展开。
+            - 棋谱写入配置的棋谱目录（并自动找回旧版遗留在临时目录的棋谱）。
+            - 修复“棋谱”设置中文件夹文本输入框不保存的问题。
 
             ### 使用 / Usage
 
             - Windows：解压后运行 `enginepk-gui.exe`；CLI 为 `enginepk.exe`，两者需在同一目录。
             - Linux/macOS：解压后运行 `enginepk-gui` 或 `enginepk`（需可用的 OpenGL 及窗口库；Linux 阻止睡眠需 `systemd-inhibit`）。
-            - Read `README.md`（中文）或 `README.en.md`（English）for setup, CLI options and detailed feature notes.
+            - Read `README.md`（中文）or `README.en.md` (English) for setup, CLI options and detailed feature notes. See `CHANGELOG.md` and `docs/TEST_REPORT.md`.
 
             ### 说明 / Notes
 

@@ -7,9 +7,17 @@
 **Cross-platform Xiangqi (Chinese chess) UCI engine match runner: native window + standalone CLI.**  
 **EnginePK** is the English name and **机斗** is the Chinese name. Native Rust window for Windows / Linux / macOS. No engines are bundled.
 
+> Current version **0.2.0** · See [CHANGELOG.md](CHANGELOG.md) for changes · Full test report: [docs/TEST_REPORT.md](docs/TEST_REPORT.md).
+
 ![EnginePK main window: single-row settings bar, empty engine list, Xiangqi file coordinates](docs/screenshots/gui-main.png)
 
 ![Real-match NPS and Chinese principal variations, using an external engine added by the user](docs/screenshots/gui-thinking.png)
+
+![After closing and reopening: the “Resume last match” banner, with history, moves, board and score restored](docs/screenshots/gui-resume-banner.png)
+
+![Record preview: step/auto-play, click a Chinese move to jump, or load the position onto the board](docs/screenshots/gui-record-preview.png)
+
+![Match history: all moves scroll, and every finished game is listed inline with a “View” button](docs/screenshots/gui-history-list.png)
 
 ## Highlights
 
@@ -18,6 +26,9 @@
 - **Readable thinking stream**: shows `NPS 1,234,567 · PV: 炮二平五 马8进7 …` Chinese notation instead of raw UCI. Raw protocol lines are preserved in JSONL `raw`.
 - **Seven simplified rule sets**: Chinese, Asian, **TianTian**, World, Computer contest, no-perpetual-check-only, and no-repetition-ruling.
 - **Game archive**: export PGN / TXT / JSON for each game at the same time. Red wins, Black wins and draws go to three user-selected folders (draw records are saved by default and can be disabled).
+- **Resume the last match**: match progress is saved continuously to `match_session.json` next to `config.json`. Reopening the app restores the previous match history, moves, board and score; an unfinished task shows a banner at the top of the main area, and “Resume last match” continues the remaining games with the task's own engines, rules, clocks and record folders.
+- **Open and preview archived records**: every row in Match History has a “View” button, and the “Archived records” list shows PGN / JSON / TXT files found in the Red-win / Black-win / Draw folders. The preview shows both sides, result, termination and Chinese move notation; step or auto-play, click a move to jump, or load the previewed position onto the board. Chinese notation in TXT records is parsed for replay too.
+- **Custom engine display names**: a display name entered when adding an engine is kept after probing instead of being overwritten by the engine's self-reported name; “Rename” on the engine card changes it at any time and saves it to `config.json`.
 - **Themes & layout**: Ink Jade / Midnight / Cinnabar / Paper themes and Comfortable / Compact density. Five modules can be enabled independently and placed in the left sidebar, main area or right sidebar. **“Engines & Parameters” is one truly integrated card**: selecting an engine expands Threads, Hash, pondering and all UCI options *inside that engine card*; there is no separate “Engine parameters” section or duplicate panel below. By default **Match History** and **Import & Cloud DB** are also in the lower left sidebar, while the main area keeps only the match console, board and thinking panels. Modules can still be moved freely from the Modules menu.
 - **Multilingual interface**: switch in System between **简体中文 / English / 日本語 / 한국어 / Tiếng Việt / ไทย / Русский**. Core interface strings are localized; longer untranslated descriptions fall back to English in non-Chinese languages. The choice is stored as `ui.language`, applies immediately and persists. Extra system fonts for Japanese, Korean, Thai, Cyrillic and Vietnamese are loaded automatically as fallbacks.
 - **New icon**: a minimal rounded jade tile with a single ivory Chinese-chess ring and one gold centre dot, with no text or decoration. It is used for the window / taskbar icon, the top-bar mark, this README and [`assets/icon.png`](assets/icon.png).
@@ -29,7 +40,7 @@
 
 ## Quick start (Windows x64)
 
-1. Download `enginepk-0.1beta-windows-x64.zip` from [GitHub Releases v0.1beta](https://github.com/Gumingjie0312/EnginePK/releases/tag/v0.1beta) (Windows x64), or use a local build in [`dist/`](dist/).
+1. Download `enginepk-0.2.0-windows-x64.zip` from [GitHub Releases v0.2.0](https://github.com/Gumingjie0312/EnginePK/releases/tag/v0.2.0) (Windows x64), or use a local build in [`dist/`](dist/).
 2. Run `enginepk-gui.exe`. The engine list is empty on first launch; keep `enginepk-gui.exe` and `enginepk.exe` in the same folder.
 3. In the left **Engines & Parameters** panel click “＋ Add engine”, choose a Xiangqi **UCI** engine executable of your own, then click “Add & probe”. At least **two participant profiles** must be added and selected before “Start Match” is enabled. Select an engine card and its Threads, Hash, pondering and engine-specific UCI options expand **inside that card**.
 4. The top bar is a **single settings row**: `EnginePK` followed by Engines / Match / Records / Board / Theme / Modules / System menus on the left; Games finished/total, phase badge and Start/Pause/Resume/Stop on the right. Settings popups never dim the background, do not block the rest of the menus, and their controls respond immediately.
@@ -46,6 +57,7 @@ Everything is stored in `config.json` and saved automatically after window chang
 - **Records**: red-win / black-win / draw output folders, PGN/TXT/JSON formats, save draw records.
 - **System**: interface language (简体中文 / English / 日本語 / 한국어 / Tiếng Việt / ไทย / Русский) and prevent device sleep (only blocks idle automatic sleep; manual sleep and forced display-off are not blocked. Effective while the program runs; released when disabled or when exiting).
 - **Engines & Parameters (one card)**: add, re-probe, remove or select engines; each selected engine's Threads, Hash, pondering setting and all UCI-specific options are embedded in its own card and expand/collapse with the checkbox.
+- **Match History (complete and scrollable)**: all plies of the current game are kept (no “last 28” / 120-ply truncation) in a scrollable list that follows the newest move and scrolls up to earlier ones. Finished games are listed inline, newest first, each with both sides, result, plies, termination reason and a “View” button instead of a clipped, fixed-height table.
 
 ### Automatic engine rule-option mapping
 
@@ -117,6 +129,7 @@ Global options: `--config <FILE>` selects the configuration (when omitted, `conf
 | `--record-formats <FORMATS>` | Comma-separated export formats, e.g. `pgn,json`; choose from `pgn,txt,json`. |
 | `--no-draw-records` | Do not save draw records (statistics only); by default draws are archived in the chosen formats too. |
 | `--flat-records` | Do not split by result; write every record directly into the output folder. |
+| `--resume <FILE>` | Resume: read a resume-state JSON (finished game count, scoreboard, records …), skip the finished games and play only the remaining ones with cumulative stats. “Resume last match” in the window writes this file for you. |
 
 While `run` is active, type `pause`, `resume`, `stop` (or `quit`) and press Enter in the terminal; pondering also stops during a pause. Environment variables: `ENGINEPK_CLOUD_ENDPOINT` overrides the cloud database URL (default `http://www.chessdb.cn/chessdb.php`); `ENGINEPK_FONT` selects a custom UI font file. Detailed CLI help is available with `enginepk <subcommand> --help`.
 
@@ -133,7 +146,8 @@ Other fields (`record_formats`, `record_draws`, `record_dirs`, `ui.modules` etc.
 
 - **Board coordinates**: Chinese numerals on the top edge, Arabic numerals on the bottom edge, both numbered from Red's right to left. The river labels “楚 河” and “汉 界” sit in the centre of the river band between ranks 4 and 5. During a game the board is read-only and follows CLI events; when idle you can click legal moves, edit positions, undo, reset or set/clear a custom starting position.
 - **Records**: PGN (ICCS plus Chinese annotations), TXT (Chinese-notation moves and start/end FEN), JSON (`enginepk.xiangqi.record/v1`, with per-move coordinates, Chinese notation and FEN). Draws are archived by default; the three user folders hold red wins, black wins and draws.
-- **Import**: PGN (multiple games, InitialFEN/FEN, comments and variations), JSON (records/arrays/FEN tables), FEN lists and TXT; list entries can load their initial or final position onto the board, and files can be dragged in.
+- **Import**: PGN (multiple games, InitialFEN/FEN, comments and variations), JSON (records/arrays/FEN tables), FEN lists and TXT (EnginePK TXT records with Chinese notation now replay their full move list); list entries can be previewed and can load their initial or final position onto the board, and files can be dragged in.
+- **Record preview**: “View” on a Match History row, an import-list entry or an archived record opens a read-only preview window: step/auto-play the board, click any Chinese move to jump to it, or load the previewed position onto the board — without disturbing a running match.
 - **Cloud database**: query the current board or batch-query final positions from imported games (up to 32 per batch). Cloud scores use the side-to-move perspective; EnginePK converts them to Red's perspective as `score_red`, keeps only unbalanced positions with `|score_red| >= threshold`, and shows the best cloud move in Chinese notation. It filters existing positions only and never enumerates the whole database.
 
 ## Build and verification
@@ -144,18 +158,18 @@ cargo fmt --all -- --check
 cargo build --release --bins
 ```
 
-- Automated tests: **48 passed, 1 ignored** (the live cloud test; it also passes when run separately, for 49 passing in total). Coverage includes seven rules (TianTian one-piece check loses on the seventh repetition, same-piece chase, chasing different pieces allowed, fivefold repetition draw, multi-piece limits etc.), automatic rule-option matching, fixed/swapped schedules, config defaults/validation, PGN/TXT/JSON records, import parsing, cloud score conversion, pondering/pause/abnormal-loss handling.
+- Automated tests: **59 passed, 1 ignored** (the live cloud test; it also passes when run separately, for 60 passing in total). Coverage includes seven rules (TianTian one-piece check loses on the seventh repetition, same-piece chase, chasing different pieces allowed, fivefold repetition draw, multi-piece limits etc.), automatic rule-option matching, fixed/swapped schedules, config defaults/validation, PGN/TXT/JSON records, import parsing, cloud score conversion, pondering/pause/abnormal-loss handling, plus resume (`--resume` plays only the remaining games with cumulative stats, scoreboard, clocks and colours matching a full run), match-session persistence, recovery of records left in the old temporary folder, TXT Chinese-notation replay, record previews and archived-record scanning.
 - Verified by running the Windows release: empty-engine default window, single-row settings bar, the seven-rule dropdown and selection, adding an external engine and auto-selecting `ChineseRule` / switching to TianTian and auto-selecting `SkyRule`, clickable settings without dimming (pondering/theme/system sleep), board coordinates and river, real Pikafish one-move mate (`--rule tian-tian`) and full games (ponder hit, timeout loss, three-format archive), the integrated engine-and-parameters card and seven-language fonts.
 - Windows is the full test / window-run host. Linux `x86_64-unknown-linux-gnu` and macOS `x86_64-apple-darwin` pass `cargo check --bins` (the window was not launched on those systems). CI: [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 - Linux build packages (Ubuntu/Debian example): `build-essential pkg-config libgl1-mesa-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libwayland-dev libfontconfig1-dev fonts-noto-cjk`. On macOS install Xcode Command Line Tools; Apple Silicon should rebuild with `aarch64-apple-darwin`.
 
 ## Automated GitHub Releases
 
-`.github/workflows/release.yml` runs on every `v*` tag push or manual `workflow_dispatch` (enter a tag such as `v0.1beta`):
+`.github/workflows/release.yml` runs on every `v*` tag push or manual `workflow_dispatch` (enter a tag such as `v0.2.0`):
 
 1. Six targets build and package in parallel: Windows x64, Windows ARM64, Linux x64, Linux ARM64, macOS Apple Silicon and macOS Intel. Windows artifacts are `.zip`; Linux/macOS artifacts are `.tar.gz`. Every archive contains both binaries, Chinese and English READMEs, the clean default config, icon, docs and samples.
 2. Windows x64, Linux x64 and macOS arm64 run the full `cargo test --locked --all-targets` suite first; the other targets are built natively or cross-compiled.
-3. After all builds succeed, `softprops/action-gh-release` creates the GitHub Release and uploads all six archives. The first version is tagged **`v0.1beta`** (Cargo SemVer `0.1.0-beta`).
+3. After all builds succeed, `softprops/action-gh-release` creates the GitHub Release and uploads all six archives. The current version is tagged **`v0.2.0`** (Cargo SemVer `0.2.0`); the first public beta was `v0.1beta` (`0.1.0-beta`).
 4. You can also trigger it from Actions → Release → Run workflow. Release page: <https://github.com/Gumingjie0312/EnginePK/releases>.
 
 ## Boundaries and licenses

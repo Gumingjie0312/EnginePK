@@ -11,6 +11,12 @@ use crate::engine::{EngineInfo, EngineOption, OptionType};
 use crate::events::{EngineBrief, GameResult, MatchEvent, MatchState, ScoreRow};
 use crate::i18n;
 use crate::import::{self, ImportedPosition};
+use crate::match_runner::ResumeState;
+use crate::record_view::{scan_record_dirs, ArchivedRecord, RecordView};
+use crate::session::{
+    recover_legacy_temp_records, resolve_record_dir, MatchSession, SessionCurrentGame,
+    SessionGameRow, SessionMove, SessionStatus, SESSION_FILE_NAME, SESSION_SCHEMA_VERSION,
+};
 use crate::variant::xiangqi::notation::piece_short_name;
 use crate::variant::xiangqi::{
     board::{file_of, rank_of, square},
@@ -180,8 +186,35 @@ struct HistoryRow {
 struct MoveChip {
     ply: u32,
     side: Color,
+    uci: String,
     notation: String,
     check: bool,
+}
+
+/// 棋谱预览窗口状态：可含同一文件里的多局（PGN 多局），可逐步回放。
+struct RecordPreview {
+    views: Vec<RecordView>,
+    view_index: usize,
+    step: usize,
+    /// 打开来源（文件名或“对局记录”里的标题）。
+    opened_from: String,
+    auto_play: bool,
+    last_tick: Option<Instant>,
+}
+
+impl RecordPreview {
+    fn view(&self) -> &RecordView {
+        let index = self.view_index.min(self.views.len().saturating_sub(1));
+        &self.views[index]
+    }
+
+    fn step_count(&self) -> usize {
+        self.view().step_count()
+    }
+
+    fn clamp_step(&mut self) {
+        self.step = self.step.min(self.step_count());
+    }
 }
 
 struct Notice {
@@ -220,6 +253,7 @@ struct RunningRun {
     child: Child,
     stdin: Option<ChildStdin>,
     snapshot: PathBuf,
+    resume_file: Option<PathBuf>,
     stdout_closed: bool,
     exit_status: Option<ExitStatus>,
     stop_sent_at: Option<Instant>,
@@ -306,6 +340,20 @@ fn file_label(path: &str) -> String {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string())
+}
+
+/// 历史对局行里挑一个最适合预览的棋谱文件（优先 PGN，其次 JSON、TXT）。
+fn preferred_record_path(paths: &[String]) -> Option<PathBuf> {
+    for extension in ["pgn", "json", "txt"] {
+        if let Some(path) = paths.iter().find(|path| {
+            Path::new(path)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
+        }) {
+            return Some(PathBuf::from(path));
+        }
+    }
+    paths.first().map(PathBuf::from)
 }
 
 fn split_args(input: &str) -> Vec<String> {
@@ -477,6 +525,23 @@ pub struct GuiApp {
     cloud_running: bool,
     cloud_query_id: u64,
     sleep_guard: super::sleep::SleepGuard,
+    /// 当前盘起始局面 FEN（写入任务存档用）。
+    current_initial_fen: String,
+    /// 棋谱预览窗口（`Some` 时显示）。
+    preview: Option<RecordPreview>,
+    /// 对局任务存档（开始对战后存在；可跨窗口重启续赛）。
+    session: Option<MatchSession>,
+    session_path: PathBuf,
+    session_dirty: bool,
+    last_session_save: Option<Instant>,
+    /// 当前 CLI 运行是否为续赛运行（MatchStart 时不能清空已恢复的历史）。
+    resuming: bool,
+    /// 扫描棋谱目录得到的历史棋谱文件。
+    archive_records: Vec<ArchivedRecord>,
+    /// 正在重命名的引擎：(引擎 id, 草稿名称)。
+    rename_engine: Option<(String, String)>,
+    /// 已完成盘次的累计用时（毫秒，来自 CLI 的 MatchEnd 事件；写入任务存档）。
+    elapsed_ms: u64,
 }
 
 impl GuiApp {
@@ -557,6 +622,7 @@ impl GuiApp {
         let board_position = XiangqiPosition::from_fen(&initial_board_fen)
             .unwrap_or_else(|_| XiangqiPosition::default());
         let total_games = config.game.total_games;
+        let session_path = base_dir.join(SESSION_FILE_NAME);
         let mut app = Self {
             ctx: cc.egui_ctx.clone(),
             config_path,
@@ -611,6 +677,16 @@ impl GuiApp {
             cloud_running: false,
             cloud_query_id: 0,
             sleep_guard: super::sleep::SleepGuard::default(),
+            current_initial_fen: initial_board_fen.clone(),
+            preview: None,
+            session: None,
+            session_path,
+            session_dirty: false,
+            last_session_save: None,
+            resuming: false,
+            archive_records: Vec::new(),
+            rename_engine: None,
+            elapsed_ms: 0,
         };
         let theme_name = app.config.ui.theme.clone();
         let density = app.config.ui.density.clone();
@@ -629,6 +705,52 @@ impl GuiApp {
                 text: "还没有引擎。打开左上角「引擎」菜单添加，选择支持 UCI 的中国象棋引擎可执行文件。"
                     .into(),
                 error: false,
+            });
+        }
+        // 恢复上次对局任务存档（若有）：显示历史/当前局面，未下完的任务给出“继续”入口。
+        let mut startup_notes: Vec<String> = Vec::new();
+        match MatchSession::load(&app.session_path) {
+            Ok(Some(session)) => {
+                let can_resume = session.can_resume();
+                let summary = format!("{} / {} 盘", session.finished_games, session.total_games);
+                app.restore_session(session);
+                if can_resume {
+                    startup_notes.push(format!(
+                        "检测到上次未完成的对局任务（已完成 {summary}）。点击主区域上方的“继续上次对局”即可接着下完剩余对局。"
+                    ));
+                } else if app
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.status == SessionStatus::Completed)
+                {
+                    startup_notes.push(format!("已恢复上次对局记录（{summary}）。"));
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                // 存档损坏时不要覆盖它：提示用户，但保留原文件。
+                startup_notes.push(format!("{error}；未恢复上次对局任务。"));
+            }
+        }
+        // 旧版窗口把棋谱写进了 %TEMP%/enginepk/runs/records；启动时复制回配置的棋谱目录。
+        let recovered = recover_legacy_temp_records(&app.base_dir, &app.config.game);
+        if recovered > 0 {
+            startup_notes.push(format!(
+                "已从临时目录找回上次导出的 {recovered} 份历史棋谱，并复制到当前配置的棋谱文件夹。"
+            ));
+        }
+        app.refresh_archive_records();
+        if !startup_notes.is_empty() {
+            let keep_error = app.notice.as_ref().is_some_and(|notice| notice.error);
+            let merged = match app.notice.take() {
+                Some(existing) if existing.error => {
+                    format!("{} {}", existing.text, startup_notes.join(" "))
+                }
+                _ => startup_notes.join(" "),
+            };
+            app.notice = Some(Notice {
+                text: merged,
+                error: keep_error,
             });
         }
         let ids: Vec<String> = app.config.engines.iter().map(|e| e.id.clone()).collect();
@@ -746,13 +868,26 @@ impl GuiApp {
                         let max = option.max.unwrap_or(1024).max(min);
                         engine.hash_mb = engine.hash_mb.clamp(min, max);
                     }
+                    // 只有用户没填自定义显示名时才采用引擎自报名称；
+                    // 用户填写的名称在探测（含重新探测）后必须保留。
                     if self.auto_name_ids.remove(&engine_id) {
-                        engine.name = info.name.clone();
+                        let reported = info.name.trim();
+                        if !reported.is_empty() {
+                            engine.name = reported.to_string();
+                        }
                     }
+                    if engine.name.trim().is_empty() {
+                        engine.name = if info.name.trim().is_empty() {
+                            engine_id.clone()
+                        } else {
+                            info.name.trim().to_string()
+                        };
+                    }
+                    let display_name = engine.name.clone();
                     self.dirty = true;
                     let mut notice_text = format!(
                         "已识别引擎「{}」：{} 项 UCI 选项。展开引擎参数即可调整。",
-                        info.name,
+                        display_name,
                         info.options.len()
                     );
                     let synced = sync_rule_options(&mut self.config);
@@ -800,6 +935,13 @@ impl GuiApp {
         self.config.selected.retain(|item| item != &id);
         self.probe_status.remove(&id);
         self.auto_name_ids.remove(&id);
+        if self
+            .rename_engine
+            .as_ref()
+            .is_some_and(|(renaming_id, _)| renaming_id == &id)
+        {
+            self.rename_engine = None;
+        }
         self.dirty = true;
     }
 
@@ -824,16 +966,20 @@ impl GuiApp {
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "engine".into());
-        let name = if form.name.trim().is_empty() {
+        let typed_name = form.name.trim().to_string();
+        let name = if typed_name.is_empty() {
             stem.clone()
         } else {
-            form.name.trim().to_string()
+            typed_name.clone()
         };
+        // 留在输入框里的文件名（未改动）不算自定义名称：探测后仍自动换成引擎自报名称；
+        // 用户亲手填写的显示名则不再被探测结果覆盖。
+        let custom_name = !typed_name.is_empty() && typed_name != stem;
         let id = unique_engine_id(&stem, &self.config.engines);
         let args = split_args(&form.args);
         self.config.engines.push(EngineConfig {
             id: id.clone(),
-            name,
+            name: name.clone(),
             path: path.to_string_lossy().into_owned(),
             args,
             protocol: "uci".into(),
@@ -848,10 +994,19 @@ impl GuiApp {
         if self.config.selected.len() < 2 {
             self.config.selected.push(id.clone());
         }
-        self.auto_name_ids.insert(id.clone());
+        if !custom_name {
+            self.auto_name_ids.insert(id.clone());
+        }
         self.add_form = AddForm::default();
         self.dirty = true;
-        self.set_notice("已添加引擎，正在调用命令行探测 UCI 选项…", false);
+        self.set_notice(
+            if custom_name {
+                format!("已添加引擎「{name}」，正在调用命令行探测 UCI 选项（显示名称会保留）。")
+            } else {
+                "已添加引擎，正在调用命令行探测 UCI 选项…".to_string()
+            },
+            false,
+        );
         self.start_probe(&id);
     }
 
@@ -919,6 +1074,7 @@ impl GuiApp {
                 }
                 self.finished_games = finished_games;
                 self.total_games = total_games;
+                self.mark_session_dirty();
             }
             MatchEvent::MatchStart {
                 total_games,
@@ -927,20 +1083,28 @@ impl GuiApp {
                 ..
             } => {
                 self.total_games = total_games;
-                self.finished_games = 0;
-                self.decided = 0;
-                self.draws = 0;
-                self.red_wins = 0;
-                self.black_wins = 0;
-                self.history.clear();
-                self.records.clear();
-                self.scoreboard.clear();
-                self.current_game = None;
+                if !self.resuming {
+                    // 新任务：清空上一次的显示状态。续赛运行时必须保留已恢复的历史与统计，
+                    // 等待 CLI 的累计事件接续。
+                    self.finished_games = 0;
+                    self.decided = 0;
+                    self.draws = 0;
+                    self.red_wins = 0;
+                    self.black_wins = 0;
+                    self.elapsed_ms = 0;
+                    self.history.clear();
+                    self.records.clear();
+                    self.scoreboard.clear();
+                    self.current_game = None;
+                    self.current_red = None;
+                    self.current_black = None;
+                }
                 self.thoughts = [ThoughtState::default(), ThoughtState::default()];
                 self.last_moves.clear();
                 self.clocks = [time_control.game_time_ms; 2];
                 self.clock_anchor = None;
                 self.config.game.rule = rule;
+                self.mark_session_dirty();
             }
             MatchEvent::GameStart {
                 game,
@@ -957,11 +1121,13 @@ impl GuiApp {
                 self.round = round;
                 self.current_red = Some(red);
                 self.current_black = Some(black);
+                self.current_initial_fen = initial_fen.clone();
                 self.thoughts = [ThoughtState::default(), ThoughtState::default()];
                 self.last_moves.clear();
                 self.clocks = [time_control.game_time_ms; 2];
                 self.clock_anchor = None;
                 self.sync_board_from_fen(&initial_fen, None, true);
+                self.mark_session_dirty();
             }
             MatchEvent::EngineReady { .. } => {}
             MatchEvent::TurnStart {
@@ -1023,13 +1189,12 @@ impl GuiApp {
                 self.last_moves.push(MoveChip {
                     ply,
                     side,
+                    uci: uci.clone(),
                     notation,
                     check,
                 });
-                if self.last_moves.len() > 120 {
-                    self.last_moves.remove(0);
-                }
                 self.sync_board_from_fen(&fen, Some(&uci), false);
+                self.mark_session_dirty();
             }
             MatchEvent::GameEnd {
                 game,
@@ -1071,9 +1236,13 @@ impl GuiApp {
                     reason_label: label,
                     detail,
                     plies,
-                    record_paths,
+                    record_paths: record_paths.clone(),
                     record_dir,
                 });
+                // 立即累计本盘导出的棋谱，界面“已导出 N 份”与任务存档保持同步。
+                self.records.extend(record_paths);
+                self.refresh_archive_records();
+                self.save_session_now();
             }
             MatchEvent::Progress {
                 finished_games,
@@ -1091,6 +1260,7 @@ impl GuiApp {
                 self.red_wins = red_wins;
                 self.black_wins = black_wins;
                 self.scoreboard = scoreboard;
+                self.mark_session_dirty();
             }
             MatchEvent::Log { level, message } => {
                 if level == "error" {
@@ -1125,10 +1295,18 @@ impl GuiApp {
                 self.black_wins = black_wins;
                 self.records = records;
                 self.scoreboard = scoreboard;
+                self.elapsed_ms = elapsed_ms;
                 self.pause_requested_ui = false;
                 self.clock_anchor = None;
                 self.thoughts[0].mode = EngineMode::Idle;
                 self.thoughts[1].mode = EngineMode::Idle;
+                if let Some(session) = self.session.as_mut() {
+                    session.status = if aborted || finished_games < session.total_games {
+                        SessionStatus::Active
+                    } else {
+                        SessionStatus::Completed
+                    };
+                }
                 if aborted {
                     self.phase = Phase::Idle;
                     self.set_notice("对战已停止；已经完成的对局棋谱仍保存在棋谱目录。", false);
@@ -1143,6 +1321,8 @@ impl GuiApp {
                         false,
                     );
                 }
+                self.refresh_archive_records();
+                self.save_session_now();
             }
             MatchEvent::Error { message, fatal } => {
                 self.set_notice(
@@ -1241,6 +1421,9 @@ impl GuiApp {
             return;
         };
         let _ = fs::remove_file(&run.snapshot);
+        if let Some(path) = &run.resume_file {
+            let _ = fs::remove_file(path);
+        }
         let success = status.success();
         if !self.saw_match_end || !success {
             self.phase = Phase::Idle;
@@ -1265,6 +1448,11 @@ impl GuiApp {
                 ),
                 true,
             );
+        }
+        // 把最终状态写回任务存档：正常结束时为 Completed；
+        // 进程异常退出/被强制关闭时仍是 Active，下次打开可“继续上次对局”。
+        if self.session.is_some() {
+            self.save_session_now();
         }
         ctx.request_repaint();
     }
@@ -1300,24 +1488,410 @@ impl GuiApp {
         }
         self.save_config();
         let snapshot_config = resolved.to_config();
+        let total_games = snapshot_config.game.total_games;
+        let previous_session = self.session.take();
+        self.resuming = false;
+        let new_session = MatchSession {
+            version: SESSION_SCHEMA_VERSION,
+            status: SessionStatus::Active,
+            config: snapshot_config.clone(),
+            total_games,
+            saved_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            ..Default::default()
+        };
+        if self.launch_run(snapshot_config, None) {
+            self.session = Some(new_session);
+            self.session_dirty = true;
+            self.save_session_now();
+        } else {
+            // 启动失败（例如快照写不进去）：保留原来的任务存档。
+            self.session = previous_session;
+            self.resuming = false;
+        }
+    }
+
+    /// 任务存档是否处于“未下完、可续赛”的状态。
+    fn session_can_resume(&self) -> bool {
+        self.session.as_ref().is_some_and(MatchSession::can_resume)
+    }
+
+    /// 继续上次未完成的对局任务：用存档里的任务配置快照重新启动 CLI，
+    /// 并通过 `--resume` 让它跳过已完成盘次、只下剩余对局。
+    fn resume_last_match(&mut self) {
+        if self.running.is_some() || self.is_locked() {
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        if !session.can_resume() {
+            return;
+        }
+        if let Err(error) = session.config.validate_structure() {
+            self.set_notice(
+                format!(
+                    "无法继续上次对局任务：任务配置快照无效（{error}）。可点“放弃续赛”后重新开始新的对战。"
+                ),
+                true,
+            );
+            return;
+        }
+        let resolved = match session.config.resolve(&self.base_dir) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                self.set_notice(
+                    format!(
+                        "无法继续上次对局任务：{error}。请恢复引擎文件/配置，或点“放弃续赛”后重新开始。"
+                    ),
+                    true,
+                );
+                return;
+            }
+        };
+        if !self.cli_path.is_file() {
+            self.set_notice(
+                format!(
+                    "找不到命令行程序 {}；请保持 enginepk（Windows 为 enginepk.exe）与 enginepk-gui 在同一目录。",
+                    self.cli_path.display()
+                ),
+                true,
+            );
+            return;
+        }
+        let snapshot_config = resolved.to_config();
+        let next_game = session.next_game_number();
+        let finished = session.finished_games;
+        let total = session.total_games;
+        if self.launch_run(snapshot_config, Some(session.resume_state())) {
+            self.set_notice(
+                format!(
+                    "正在继续上次对局任务：已完成 {finished} / {total} 盘，接下来从第 {next_game} 盘开始。"
+                ),
+                false,
+            );
+        }
+    }
+
+    /// 放弃续赛：保留显示的历史与已导出的棋谱文件，只是不再提示“继续上次对局”。
+    fn abandon_session(&mut self) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if !session.can_resume() {
+            return;
+        }
+        session.status = SessionStatus::Abandoned;
+        self.session_dirty = true;
+        self.save_session_now();
+        self.status_message = "已放弃续赛；上次对局进度保留显示，可随时开始新的对战。".into();
+        self.set_notice(
+            "已放弃上次未完成的对局任务；已导出的棋谱文件不会被删除。",
+            false,
+        );
+    }
+
+    /// 把窗口中的对局进度同步进内存里的任务存档对象。
+    fn sync_session(&mut self) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        session.total_games = self.total_games;
+        session.finished_games = self.finished_games;
+        session.decided = self.decided;
+        session.draws = self.draws;
+        session.red_wins = self.red_wins;
+        session.black_wins = self.black_wins;
+        session.elapsed_ms = self.elapsed_ms;
+        session.scoreboard = self.scoreboard.clone();
+        // 只有 CLI 的 Progress 事件才更新 finished_games，它与 GameEnd 之间可能有一帧的
+        // “中间态”（history 已多出一行、finished_games 还没加）。存档只截取前
+        // finished_games 盘，并据此派生 records，保证存档始终自洽、续赛不会重复计盘。
+        let completed = (self.finished_games as usize).min(self.history.len());
+        session.history = self
+            .history
+            .get(..completed)
+            .unwrap_or(&[])
+            .iter()
+            .map(|row| SessionGameRow {
+                game: row.game,
+                red: row.red.clone(),
+                black: row.black.clone(),
+                result: row.result,
+                reason_label: row.reason_label.clone(),
+                detail: row.detail.clone(),
+                plies: row.plies,
+                record_paths: row.record_paths.clone(),
+                record_dir: row.record_dir.clone(),
+            })
+            .collect();
+        session.records = session
+            .history
+            .iter()
+            .flat_map(|row| row.record_paths.iter().cloned())
+            .collect();
+        session.current_game = self.current_game.map(|game| SessionCurrentGame {
+            game,
+            round: self.round,
+            total_games: self.total_games,
+            red: self.current_red.clone(),
+            black: self.current_black.clone(),
+            initial_fen: self.current_initial_fen.clone(),
+            moves: self
+                .last_moves
+                .iter()
+                .map(|mv| SessionMove {
+                    ply: mv.ply,
+                    side: mv.side,
+                    uci: mv.uci.clone(),
+                    notation: mv.notation.clone(),
+                    check: mv.check,
+                })
+                .collect(),
+            clocks_ms: self.clocks,
+            board_fen: self.board_position.to_fen(),
+            ended: self.history.last().is_some_and(|row| row.game == game),
+        });
+        session.saved_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    }
+
+    fn mark_session_dirty(&mut self) {
+        if self.session.is_some() {
+            self.session_dirty = true;
+        }
+    }
+
+    /// 立即把当前进度写入 `match_session.json`。
+    fn save_session_now(&mut self) {
+        if self.session.is_none() {
+            return;
+        }
+        self.sync_session();
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        match session.save(&self.session_path) {
+            Ok(()) => {
+                self.session_dirty = false;
+                self.last_session_save = Some(Instant::now());
+            }
+            Err(error) => {
+                self.session_dirty = false;
+                if !self.is_locked() {
+                    self.set_notice(error, true);
+                }
+            }
+        }
+    }
+
+    /// 用任务存档恢复界面：历史对局、着法列表、积分榜、棋盘与统计。
+    fn restore_session(&mut self, session: MatchSession) {
+        self.total_games = session.total_games;
+        self.finished_games = session.finished_games;
+        self.decided = session.decided;
+        self.draws = session.draws;
+        self.red_wins = session.red_wins;
+        self.black_wins = session.black_wins;
+        self.elapsed_ms = session.elapsed_ms;
+        self.records = session.records.clone();
+        self.scoreboard = session.scoreboard.clone();
+        self.history = session
+            .history
+            .iter()
+            .map(|row| HistoryRow {
+                game: row.game,
+                red: row.red.clone(),
+                black: row.black.clone(),
+                result: row.result,
+                reason_label: row.reason_label.clone(),
+                detail: row.detail.clone(),
+                plies: row.plies,
+                record_paths: row.record_paths.clone(),
+                record_dir: row.record_dir.clone(),
+            })
+            .collect();
+        if let Some(current) = &session.current_game {
+            self.current_game = Some(current.game);
+            self.round = current.round;
+            self.current_red = current.red.clone();
+            self.current_black = current.black.clone();
+            self.last_moves = current
+                .moves
+                .iter()
+                .map(|mv| MoveChip {
+                    ply: mv.ply,
+                    side: mv.side,
+                    uci: mv.uci.clone(),
+                    notation: mv.notation.clone(),
+                    check: mv.check,
+                })
+                .collect();
+            self.clocks = current.clocks_ms;
+            if !current.initial_fen.trim().is_empty() {
+                self.current_initial_fen = current.initial_fen.clone();
+            }
+            if let Ok(position) = XiangqiPosition::from_fen(&current.board_fen) {
+                self.board_position = position;
+            }
+            self.board_last_move = current
+                .moves
+                .last()
+                .and_then(|mv| XiangqiMove::from_str(&mv.uci).ok())
+                .map(|mv| (mv.from, mv.to));
+            self.board_history.clear();
+            self.board_selected = None;
+            self.board_legal_targets.clear();
+            self.board_mode = BoardMode::Play;
+            self.board_message = None;
+            self.clock_anchor = None;
+        }
+        self.status_message = if session.can_resume() {
+            format!(
+                "上次对局任务未完成：已完成 {} / {} 盘。点击上方“继续上次对局”接着下完剩余 {} 盘。",
+                session.finished_games,
+                session.total_games,
+                session.remaining_games()
+            )
+        } else if session.status == SessionStatus::Completed
+            || session.finished_games >= session.total_games
+        {
+            format!(
+                "上次对局已完成：{} / {} 盘。",
+                session.finished_games, session.total_games
+            )
+        } else {
+            format!(
+                "上次对局任务已放弃（{} / {} 盘）。",
+                session.finished_games, session.total_games
+            )
+        };
+        self.session = Some(session);
+        self.session_dirty = false;
+    }
+
+    /// 重新扫描红胜/黑胜/和棋三个棋谱目录，更新“历史棋谱”列表。
+    fn refresh_archive_records(&mut self) {
+        let dirs: Vec<(String, PathBuf)> = [
+            (
+                i18n::t("红胜", "Red win").to_string(),
+                resolve_record_dir(&self.base_dir, &self.config.game.record_dirs.red_win),
+            ),
+            (
+                i18n::t("黑胜", "Black win").to_string(),
+                resolve_record_dir(&self.base_dir, &self.config.game.record_dirs.black_win),
+            ),
+            (
+                i18n::t("和棋", "Draw").to_string(),
+                resolve_record_dir(&self.base_dir, &self.config.game.record_dirs.draw),
+            ),
+        ]
+        .to_vec();
+        let refs: Vec<(&str, &Path)> = dirs
+            .iter()
+            .map(|(label, path)| (label.as_str(), path.as_path()))
+            .collect();
+        self.archive_records = scan_record_dirs(&refs);
+    }
+
+    fn open_record_preview(&mut self, views: Vec<RecordView>, opened_from: String) {
+        if views.is_empty() {
+            return;
+        }
+        self.preview = Some(RecordPreview {
+            views,
+            view_index: 0,
+            step: 0,
+            opened_from,
+            auto_play: false,
+            last_tick: None,
+        });
+    }
+
+    /// 打开棋谱文件并显示预览（不修改棋盘；可在预览窗口里把局面载入棋盘）。
+    fn open_record_file(&mut self, path: &Path) {
+        // 棋谱文件可能被移动过：按文件名在当前棋谱目录的扫描结果里找回。
+        let resolved = if path.is_file() {
+            path.to_path_buf()
+        } else {
+            self.archive_records
+                .iter()
+                .find(|record| record.path.file_name() == path.file_name())
+                .map(|record| record.path.clone())
+                .unwrap_or_else(|| path.to_path_buf())
+        };
+        let path = resolved.as_path();
+        match RecordView::from_file(path) {
+            Ok(views) => {
+                let count = views.len();
+                let title = file_label(&path.to_string_lossy());
+                self.open_record_preview(views, title.clone());
+                if count > 1 {
+                    self.set_notice(
+                        format!("已打开棋谱 {title}：文件内含 {count} 局，可在预览窗口切换。"),
+                        false,
+                    );
+                }
+            }
+            Err(error) => {
+                self.set_notice(format!("无法打开棋谱 {}：{error}", path.display()), true);
+            }
+        }
+    }
+
+    /// 预览“棋谱导入与云库”列表中某一项。
+    fn open_imported_preview(&mut self, index: usize) {
+        let Some(item) = self.imported_positions.get(index) else {
+            return;
+        };
+        match RecordView::from_imported(item) {
+            Ok(view) => {
+                let title = view.title.clone();
+                self.open_record_preview(vec![view], title);
+            }
+            Err(error) => {
+                self.set_notice(format!("无法预览这局棋谱：{error}"), true);
+            }
+        }
+    }
+
+    /// 写出运行快照并启动 `enginepk run --events jsonl`；成功返回 true。
+    /// `resume` 为 `Some` 时附带 `--resume <FILE>`（只下剩余盘次并累计成绩）。
+    fn launch_run(&mut self, snapshot_config: AppConfig, resume: Option<ResumeState>) -> bool {
         let run_id = self.run_id_counter + 1;
         self.run_id_counter = run_id;
         let run_dir = std::env::temp_dir().join("enginepk").join("runs");
         if let Err(error) = fs::create_dir_all(&run_dir) {
             self.set_notice(format!("无法创建运行目录：{error}"), true);
-            return;
+            return false;
         }
         let snapshot = run_dir.join(format!("run-{}-{run_id}.json", std::process::id()));
         let snapshot_json = match serde_json::to_string_pretty(&snapshot_config) {
             Ok(json) => json,
             Err(error) => {
                 self.set_notice(format!("无法生成运行快照：{error}"), true);
-                return;
+                return false;
             }
         };
         if let Err(error) = fs::write(&snapshot, snapshot_json) {
             self.set_notice(format!("无法写入运行快照：{error}"), true);
-            return;
+            return false;
+        }
+        let mut resume_file: Option<PathBuf> = None;
+        if let Some(state) = &resume {
+            let path = run_dir.join(format!("run-{}-{run_id}.resume.json", std::process::id()));
+            let json = match serde_json::to_string_pretty(state) {
+                Ok(json) => json,
+                Err(error) => {
+                    let _ = fs::remove_file(&snapshot);
+                    self.set_notice(format!("无法生成续赛状态：{error}"), true);
+                    return false;
+                }
+            };
+            if let Err(error) = fs::write(&path, json) {
+                let _ = fs::remove_file(&snapshot);
+                self.set_notice(format!("无法写入续赛状态：{error}"), true);
+                return false;
+            }
+            resume_file = Some(path);
         }
         let mut command = Command::new(&self.cli_path);
         command
@@ -1329,54 +1903,84 @@ impl GuiApp {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(path) = &resume_file {
+            command.arg("--resume").arg(path);
+        }
         hide_console(&mut command);
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
                 let _ = fs::remove_file(&snapshot);
+                if let Some(path) = &resume_file {
+                    let _ = fs::remove_file(path);
+                }
                 self.set_notice(format!("无法启动命令行对战进程：{error}"), true);
-                return;
+                return false;
             }
         };
         let stdin = child.stdin.take();
         let Some(stdout) = child.stdout.take() else {
             let _ = child.kill();
             let _ = fs::remove_file(&snapshot);
+            if let Some(path) = &resume_file {
+                let _ = fs::remove_file(path);
+            }
             self.set_notice("无法取得命令行 stdout", true);
-            return;
+            return false;
         };
         let stderr = child.stderr.take();
 
+        let resuming = resume.is_some();
+        self.resuming = resuming;
         self.saw_match_end = false;
         self.pause_requested_ui = false;
         self.last_diag.clear();
         self.notice = None;
         self.phase = Phase::Initializing;
-        self.status_message = "正在启动命令行与双方引擎…".into();
-        self.finished_games = 0;
-        self.decided = 0;
-        self.draws = 0;
-        self.red_wins = 0;
-        self.black_wins = 0;
-        self.history.clear();
-        self.records.clear();
-        self.scoreboard.clear();
-        self.current_game = None;
-        self.current_red = None;
-        self.current_black = None;
-        self.last_moves.clear();
+        self.status_message = if resuming {
+            "正在继续上次对局任务…".into()
+        } else {
+            "正在启动命令行与双方引擎…".into()
+        };
         self.thoughts = [ThoughtState::default(), ThoughtState::default()];
-        self.clocks = [
-            self.config.game.game_time_ms(),
-            self.config.game.game_time_ms(),
-        ];
         self.clock_anchor = None;
-        self.total_games = self.config.game.total_games;
+        if resuming {
+            // 续赛：保留已恢复的历史/统计/棋盘，等 CLI 事件接着累计。
+            self.total_games = snapshot_config.game.total_games;
+        } else {
+            self.finished_games = 0;
+            self.decided = 0;
+            self.draws = 0;
+            self.red_wins = 0;
+            self.black_wins = 0;
+            self.elapsed_ms = 0;
+            self.history.clear();
+            self.records.clear();
+            self.scoreboard.clear();
+            self.current_game = None;
+            self.current_red = None;
+            self.current_black = None;
+            self.last_moves.clear();
+            self.clocks = [
+                snapshot_config.game.game_time_ms(),
+                snapshot_config.game.game_time_ms(),
+            ];
+            self.total_games = snapshot_config.game.total_games;
+            self.current_initial_fen = snapshot_config
+                .game
+                .initial_fen
+                .clone()
+                .unwrap_or_else(|| INITIAL_FEN.to_string());
+        }
+        if resuming {
+            self.last_moves.clear();
+        }
         self.running = Some(RunningRun {
             id: run_id,
             child,
             stdin,
             snapshot,
+            resume_file,
             stdout_closed: false,
             exit_status: None,
             stop_sent_at: None,
@@ -1428,6 +2032,7 @@ impl GuiApp {
                 }
             });
         }
+        true
     }
 
     fn send_control(&mut self, text: &str) -> bool {
@@ -1698,10 +2303,41 @@ impl GuiApp {
     }
 
     fn draw_board_canvas(&self, ui: &mut Ui) -> (Option<u8>, Option<u8>) {
+        Self::draw_board_canvas_inner(
+            ui,
+            &self.board_position,
+            self.board_selected,
+            &self.board_legal_targets,
+            self.board_last_move,
+            true,
+            42.0,
+        )
+    }
+
+    /// 在 `ui` 中绘制中国象棋棋盘。`position` 为要显示的局面；`selected`、
+    /// `legal_targets` 与 `last_move` 控制高亮；`allow_input == false` 时只读
+    /// （棋谱预览窗口使用，不影响主棋盘状态）。
+    #[allow(clippy::too_many_arguments)]
+    fn draw_board_canvas_inner(
+        ui: &mut Ui,
+        position: &XiangqiPosition,
+        selected: Option<u8>,
+        legal_targets: &[u8],
+        last_move: Option<(u8, u8)>,
+        allow_input: bool,
+        max_cell: f32,
+    ) -> (Option<u8>, Option<u8>) {
         let palette = theme::p();
-        let size = (ui.available_width() / 10.2).clamp(27.0, 42.0).floor();
+        let size = (ui.available_width() / 10.2).clamp(27.0, max_cell).floor();
         let total = Vec2::new(size * 10.0, size * 11.0);
-        let (rect, response) = ui.allocate_exact_size(total, Sense::click());
+        let (rect, response) = ui.allocate_exact_size(
+            total,
+            if allow_input {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        );
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, egui::CornerRadius::same(14), palette.board_bg);
         painter.rect_stroke(
@@ -1822,7 +2458,7 @@ impl GuiApp {
             );
         }
         // 上一步起点/终点高亮
-        if let Some((from, to)) = self.board_last_move {
+        if let Some((from, to)) = last_move {
             for sq in [from, to] {
                 let center = point(file_of(sq), rank_of(sq));
                 let highlight = Color32::from_rgba_unmultiplied(
@@ -1835,7 +2471,7 @@ impl GuiApp {
             }
         }
         // 选中棋子与合法目标
-        if let Some(from) = self.board_selected {
+        if let Some(from) = selected {
             let center = point(file_of(from), rank_of(from));
             painter.circle_stroke(
                 center,
@@ -1843,9 +2479,9 @@ impl GuiApp {
                 Stroke::new(2.8_f32, palette.board_highlight),
             );
         }
-        for &target in &self.board_legal_targets {
+        for &target in legal_targets {
             let center = point(file_of(target), rank_of(target));
-            if self.board_position.piece_at(target).is_some() {
+            if position.piece_at(target).is_some() {
                 painter.circle_stroke(
                     center,
                     size * 0.43,
@@ -1857,7 +2493,7 @@ impl GuiApp {
         }
         // 棋子
         for sq in 0..90u8 {
-            let Some(piece) = self.board_position.piece_at(sq) else {
+            let Some(piece) = position.piece_at(sq) else {
                 continue;
             };
             let center = point(file_of(sq), rank_of(sq));
@@ -1882,7 +2518,7 @@ impl GuiApp {
             );
         }
         // 当前行棋方被将军：给将/帅加醒目光环（仅对合法局面）
-        if let Some(valid) = self.board_valid() {
+        if let Some(valid) = XiangqiPosition::from_fen(&position.to_fen()).ok() {
             let side = valid.side_to_move();
             if valid.is_in_check_for(side) {
                 if let Some(king_sq) = valid.find_general(side) {
@@ -1904,12 +2540,10 @@ impl GuiApp {
             let target = point(file as i8, rank as i8);
             (target.distance(position) <= size * 0.52).then(|| square(file as i8, rank as i8))
         };
-        let clicked = response
-            .clicked()
+        let clicked = (allow_input && response.clicked())
             .then(|| response.interact_pointer_pos().and_then(square_at))
             .flatten();
-        let secondary = response
-            .secondary_clicked()
+        let secondary = (allow_input && response.secondary_clicked())
             .then(|| response.interact_pointer_pos().and_then(square_at))
             .flatten();
         (clicked, secondary)
@@ -2099,6 +2733,21 @@ impl GuiApp {
         let mut checked = selected;
         let mut remove = false;
         let mut probe = false;
+        let mut rename = false;
+        let renaming = self
+            .rename_engine
+            .as_ref()
+            .is_some_and(|(renaming_id, _)| renaming_id == &id);
+        let mut rename_draft = if renaming {
+            self.rename_engine
+                .as_ref()
+                .map(|(_, draft)| draft.clone())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let mut rename_commit = false;
+        let mut rename_cancel = false;
         let border = if selected {
             theme::p().jade_dim
         } else {
@@ -2170,6 +2819,24 @@ impl GuiApp {
                         {
                             remove = true;
                         }
+                        if ui
+                            .add_enabled(
+                                !locked && !renaming,
+                                egui::Button::new(
+                                    RichText::new(i18n::t("改名", "Rename"))
+                                        .size(11.0)
+                                        .color(theme::p().text_soft),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text(i18n::t(
+                                "修改引擎的显示名称；自定义名称不会被探测结果覆盖",
+                                "Change the display name; probing will not overwrite a custom name",
+                            ))
+                            .clicked()
+                        {
+                            rename = true;
+                        }
                         if probe_running {
                             ui.add(egui::Spinner::new().size(12.0));
                         } else if ui
@@ -2212,6 +2879,37 @@ impl GuiApp {
                         .wrap(),
                     );
                 }
+                if renaming {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        // 固定宽度：不要用 available_width 推导，否则文本编辑框的期望宽度
+                        // 会随可伸缩侧栏一起增长，形成“侧栏越撑越宽”的正反馈。
+                        let response = ui.add(
+                            egui::TextEdit::singleline(&mut rename_draft)
+                                .hint_text(i18n::t("引擎显示名称", "Engine display name"))
+                                .desired_width(150.0),
+                        );
+                        if response.lost_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                        {
+                            rename_commit = true;
+                        }
+                        let can_save =
+                            !rename_draft.trim().is_empty() && rename_draft.trim() != name;
+                        if ui
+                            .add_enabled(can_save, secondary_button(i18n::t("保存", "Save"), 56.0))
+                            .clicked()
+                        {
+                            rename_commit = true;
+                        }
+                        if ui
+                            .add(secondary_button(i18n::t("取消", "Cancel"), 56.0))
+                            .clicked()
+                        {
+                            rename_cancel = true;
+                        }
+                    });
+                }
                 if selected {
                     ui.add_space(5.0);
                     ui.separator();
@@ -2220,6 +2918,26 @@ impl GuiApp {
                     self.engine_settings(ui, index);
                 }
             });
+        if rename {
+            self.rename_engine = Some((id.clone(), name.clone()));
+        } else if renaming {
+            if rename_commit {
+                let trimmed = rename_draft.trim();
+                if trimmed.is_empty() {
+                    self.set_notice("显示名称不能为空。", true);
+                } else if let Some(engine) = self.config.engines.get_mut(index) {
+                    engine.name = trimmed.to_string();
+                    self.auto_name_ids.remove(&id);
+                    self.dirty = true;
+                    self.rename_engine = None;
+                    self.set_notice(format!("已将引擎显示名称改为「{trimmed}」。"), false);
+                }
+            } else if rename_cancel {
+                self.rename_engine = None;
+            } else {
+                self.rename_engine = Some((id.clone(), rename_draft));
+            }
+        }
         if checked != selected {
             self.toggle_selection(&id);
         }
@@ -2571,15 +3289,17 @@ impl GuiApp {
             });
     }
 
-    fn history_card(&self, ui: &mut Ui) {
+    fn history_card(&mut self, ui: &mut Ui) {
+        let p = theme::p();
+        let mut preview_request: Option<PathBuf> = None;
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(i18n::t("对局记录", "Match history"))
                         .size(15.0)
                         .strong()
-                        .color(theme::p().text),
+                        .color(p.text),
                 );
                 if !self.records.is_empty() {
                     ui.label(
@@ -2587,8 +3307,8 @@ impl GuiApp {
                             format!("已导出 {} 份棋谱", self.records.len()),
                             format!("{} record files exported", self.records.len()),
                         ))
-                            .size(11.0)
-                            .color(theme::p().jade),
+                        .size(11.0)
+                        .color(p.jade),
                     );
                 }
             });
@@ -2598,7 +3318,7 @@ impl GuiApp {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     for row in &self.scoreboard {
                         egui::Frame::new()
-                            .fill(theme::p().panel_alt)
+                            .fill(p.panel_alt)
                             .corner_radius(8.0)
                             .inner_margin(egui::Margin::symmetric(8, 4))
                             .show(ui, |ui| {
@@ -2608,152 +3328,236 @@ impl GuiApp {
                                         row.name, row.points, row.wins, row.draws, row.losses
                                     ))
                                     .size(11.0)
-                                    .color(theme::p().text_soft),
+                                    .color(p.text_soft),
                                 );
                             });
                     }
                 });
             }
-            ui.add_space(3.0);
+            ui.add_space(4.0);
+            // ── 着法记录：完整保留、不截断；可滚动并默认跟到最新一着，向上滑可回看更早着法 ──
+            let moves_label = i18n::pick(
+                format!("着法记录 · {} 步", self.last_moves.len()),
+                format!("Moves · {} plies", self.last_moves.len()),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(moves_label)
+                        .size(12.5)
+                        .strong()
+                        .color(p.text_soft),
+                );
+                if !self.last_moves.is_empty() {
+                    ui.label(
+                        RichText::new(i18n::t(
+                            "完整着法 · 向上滚动可回看",
+                            "All plies · scroll up for earlier moves",
+                        ))
+                        .size(10.5)
+                        .color(p.faint),
+                    );
+                }
+            });
             if self.last_moves.is_empty() {
                 ui.label(
                     RichText::new(i18n::t("尚无着法。", "No moves yet."))
                         .size(11.0)
-                        .color(theme::p().faint),
+                        .color(p.faint),
                 );
             } else {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    let start = self.last_moves.len().saturating_sub(28);
-                    for chip in &self.last_moves[start..] {
-                        let text = if chip.side == Color::Red {
-                            format!("{}. {}", (chip.ply + 1) / 2, chip.notation)
-                        } else {
-                            chip.notation.clone()
-                        };
-                        ui.label(RichText::new(text).size(11.0).color(if chip.check {
-                            theme::p().amber
-                        } else {
-                            theme::p().muted
-                        }));
-                    }
-                });
-            }
-            ui.add_space(5.0);
-            if self.history.is_empty() {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(14.0);
-                    ui.label(
-                        RichText::new(i18n::t(
-                            "完成的对局会列在这里，点击或悬停可查看终止原因与棋谱路径",
-                            "Finished games will appear here; hover to see the termination reason and record paths",
-                        ))
-                            .size(11.5)
-                            .color(theme::p().muted),
-                    );
-                    ui.add_space(12.0);
-                });
-            } else {
                 ScrollArea::vertical()
-                    .id_salt("history_scroll")
+                    .id_salt("move_history_scroll")
+                    .stick_to_bottom(true)
                     .auto_shrink([false, false])
                     .max_height(150.0)
                     .show(ui, |ui| {
-                        egui::Grid::new("history_grid")
-                            .num_columns(6)
-                            .striped(true)
-                            .spacing([14.0, 6.0])
+                        ui.set_width(ui.available_width());
+                        egui::Grid::new("move_history_grid")
+                            .num_columns(3)
+                            .spacing([10.0, 3.0])
                             .show(ui, |ui| {
-                                for heading in [
-                                    i18n::t("盘", "Game"),
-                                    i18n::t("红方", "Red"),
-                                    i18n::t("黑方", "Black"),
-                                    i18n::t("结果", "Result"),
-                                    i18n::t("终止原因", "Termination"),
-                                    i18n::t("步数 / 棋谱", "Plies / Records"),
-                                ] {
+                                let moves = &self.last_moves;
+                                let mut index = 0usize;
+                                while index < moves.len() {
+                                    let chip = &moves[index];
+                                    let number = (chip.ply + 1) / 2;
                                     ui.label(
-                                        RichText::new(heading).size(10.5).color(theme::p().muted),
-                                    );
-                                }
-                                ui.end_row();
-                                for row in self.history.iter().rev() {
-                                    ui.label(
-                                        RichText::new(format!("#{}", row.game))
-                                            .size(11.5)
+                                        RichText::new(format!("{number}."))
+                                            .size(10.8)
                                             .monospace()
-                                            .color(theme::p().muted),
+                                            .color(p.faint),
                                     );
-                                    ui.label(
-                                        RichText::new(truncate_chars(&row.red, 20))
-                                            .size(11.5)
-                                            .color(theme::p().text_soft),
-                                    )
-                                    .on_hover_text(&row.red);
-                                    ui.label(
-                                        RichText::new(truncate_chars(&row.black, 20))
-                                            .size(11.5)
-                                            .color(theme::p().text_soft),
-                                    )
-                                    .on_hover_text(&row.black);
-                                    let result_color = match row.result {
-                                        GameResult::RedWin => theme::p().red_soft,
-                                        GameResult::BlackWin => theme::p().jade,
-                                        GameResult::Draw => theme::p().muted,
-                                    };
-                                    ui.label(
-                                        RichText::new(row.result.label_zh())
-                                            .size(11.5)
-                                            .strong()
-                                            .color(result_color),
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(truncate_chars(&row.reason_label, 28))
-                                                .size(11.0)
-                                                .color(theme::p().text_soft),
-                                        )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(format!("{}\n{}", row.reason_label, row.detail));
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(i18n::pick(
-                                                format!("{} 步", row.plies),
-                                                format!("{} plies", row.plies),
-                                            ))
-                                                .size(11.0)
-                                                .color(theme::p().muted),
-                                        );
-                                        if row.record_paths.is_empty() {
-                                            ui.label(
-                                                RichText::new(i18n::t("未保存", "Not saved"))
-                                                    .size(10.5)
-                                                    .color(theme::p().faint),
-                                            );
+                                    if chip.side == Color::Red {
+                                        ui.label(RichText::new(&chip.notation).size(11.8).color(
+                                            if chip.check { p.amber } else { p.text_soft },
+                                        ));
+                                        index += 1;
+                                        if index < moves.len() && moves[index].side == Color::Black {
+                                            let reply = &moves[index];
+                                            ui.label(RichText::new(&reply.notation).size(11.8).color(
+                                                if reply.check { p.amber } else { p.text_soft },
+                                            ));
+                                            index += 1;
                                         } else {
-                                            let mut hover = String::new();
-                                            if let Some(directory) = &row.record_dir {
-                                                hover.push_str(&format!("目录：{directory}\n"));
-                                            }
-                                            hover.push_str(&row.record_paths.join("\n"));
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "已导出 {} 份",
-                                                    row.record_paths.len()
-                                                ))
-                                                .size(10.5)
-                                                .color(theme::p().jade),
-                                            )
-                                            .on_hover_text(hover);
+                                            ui.label("");
                                         }
-                                    });
+                                    } else {
+                                        // 自定义起始局面可能由黑方先走。
+                                        ui.label(RichText::new("…").size(11.0).color(p.faint));
+                                        ui.label(RichText::new(&chip.notation).size(11.8).color(
+                                            if chip.check { p.amber } else { p.text_soft },
+                                        ));
+                                        index += 1;
+                                    }
                                     ui.end_row();
                                 }
                             });
                     });
             }
+            ui.add_space(5.0);
+            if self.history.is_empty() {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(i18n::t(
+                            "完成的对局会列在这里；点“查看”可预览棋谱、终止原因与棋谱路径",
+                            "Finished games will appear here; click “View” to preview the record, termination reason and paths",
+                        ))
+                        .size(11.5)
+                        .color(p.muted),
+                    );
+                    ui.add_space(8.0);
+                });
+            } else {
+                ui.separator();
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(i18n::pick(
+                            format!("已完成对局 · {} 盘", self.history.len()),
+                            format!("Finished games · {}", self.history.len()),
+                        ))
+                        .size(12.5)
+                        .strong()
+                        .color(p.text_soft),
+                    );
+                    ui.label(
+                        RichText::new(i18n::t(
+                            "最新在前 · 全部条目直接展开，随侧栏滚动",
+                            "Newest first · every row is listed inline and scrolls with the sidebar",
+                        ))
+                        .size(10.5)
+                        .color(p.faint),
+                    );
+                });
+                ui.add_space(3.0);
+                for row in self.history.iter().rev() {
+                    egui::Frame::new()
+                        .fill(p.panel_alt)
+                        .corner_radius(8.0)
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("#{}", row.game))
+                                        .size(11.5)
+                                        .monospace()
+                                        .color(p.muted),
+                                );
+                                let result_color = match row.result {
+                                    GameResult::RedWin => p.red_soft,
+                                    GameResult::BlackWin => p.jade,
+                                    GameResult::Draw => p.muted,
+                                };
+                                ui.label(
+                                    RichText::new(row.result.label_zh())
+                                        .size(11.5)
+                                        .strong()
+                                        .color(result_color),
+                                );
+                                ui.label(
+                                    RichText::new(i18n::pick(
+                                        format!("· {} 步", row.plies),
+                                        format!("· {} plies", row.plies),
+                                    ))
+                                    .size(10.8)
+                                    .color(p.muted),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if row.record_paths.is_empty() {
+                                        ui.label(
+                                            RichText::new(i18n::t("未保存棋谱", "No record saved"))
+                                                .size(10.5)
+                                                .color(p.faint),
+                                        );
+                                    } else if ui
+                                        .small_button(i18n::t("查看", "View"))
+                                        .on_hover_text(i18n::pick(
+                                            format!(
+                                                "在窗口内打开并预览这盘棋的棋谱（可逐步回放）\n{}",
+                                                row.record_paths.join("\n")
+                                            ),
+                                            format!(
+                                                "Open the in-app record preview for this game (step through moves)\n{}",
+                                                row.record_paths.join("\n")
+                                            ),
+                                        ))
+                                        .clicked()
+                                    {
+                                        if let Some(path) = preferred_record_path(&row.record_paths)
+                                        {
+                                            preview_request = Some(path);
+                                        }
+                                    }
+                                    if !row.record_paths.is_empty() {
+                                        ui.label(
+                                            RichText::new(i18n::pick(
+                                                format!("已导出 {} 份", row.record_paths.len()),
+                                                format!("{} files", row.record_paths.len()),
+                                            ))
+                                            .size(10.2)
+                                            .color(p.jade),
+                                        );
+                                    }
+                                });
+                            });
+                            ui.add_space(1.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("红：{}   黑：{}", row.red, row.black))
+                                        .size(11.3)
+                                        .color(p.text_soft),
+                                )
+                                .wrap(),
+                            );
+                            let mut hover = String::new();
+                            if let Some(directory) = &row.record_dir {
+                                hover.push_str(&format!("目录：{directory}\n"));
+                            }
+                            hover.push_str(&format!(
+                                "终止原因：{}\n详情：{}\n{}",
+                                row.reason_label,
+                                row.detail,
+                                row.record_paths.join("\n")
+                            ));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{} · {}", row.reason_label, row.detail))
+                                        .size(10.8)
+                                        .color(p.muted),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(hover);
+                        });
+                    ui.add_space(4.0);
+                }
+            }
         });
+        if let Some(path) = preview_request {
+            self.open_record_file(&path);
+        }
     }
 
     fn add_engine_window(&mut self, ctx: &egui::Context) {
@@ -2791,7 +3595,10 @@ impl GuiApp {
                 );
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new(i18n::t("显示名称（可选）", "Display name (optional)"))
+                    RichText::new(i18n::t(
+                        "显示名称（可选，填写后探测不会覆盖）",
+                        "Display name (optional; kept after probing)",
+                    ))
                         .size(11.5)
                         .color(theme::p().muted),
                 );
@@ -2896,6 +3703,31 @@ impl eframe::App for GuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_workers(ctx);
         self.poll_child(ctx);
+        // 运行中节流写入任务存档（最多每 0.6 秒一次；关键节点在 apply_event 中立即保存）。
+        if self.session_dirty
+            && self
+                .last_session_save
+                .map_or(true, |at| at.elapsed() >= Duration::from_millis(600))
+        {
+            self.save_session_now();
+        }
+        // 棋谱预览的自动播放。
+        if let Some(preview) = &mut self.preview {
+            if preview.auto_play {
+                let due = preview
+                    .last_tick
+                    .map_or(true, |tick| tick.elapsed() >= Duration::from_millis(650));
+                if due {
+                    if preview.step < preview.step_count() {
+                        preview.step += 1;
+                        preview.last_tick = Some(Instant::now());
+                    } else {
+                        preview.auto_play = false;
+                    }
+                }
+                ctx.request_repaint_after(Duration::from_millis(120));
+            }
+        }
         // 拖放棋谱/局面文件到窗口即可批量导入。
         let dropped: Vec<PathBuf> = ctx.input(|input| {
             input
@@ -2969,6 +3801,7 @@ impl eframe::App for GuiApp {
             });
         self.draw_menu_popup(ctx);
         self.add_engine_window(ctx);
+        self.record_preview_window(ctx);
         if self.dirty && !self.is_locked() {
             self.save_config();
         }
@@ -2989,6 +3822,8 @@ impl eframe::App for GuiApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_config();
+        // 关闭窗口前保存对局任务存档：下次打开可继续未下完的任务。
+        self.save_session_now();
         if let Some(mut run) = self.running.take() {
             if let Some(stdin) = run.stdin.as_mut() {
                 let _ = writeln!(stdin, "stop");
@@ -3009,6 +3844,9 @@ impl eframe::App for GuiApp {
                 }
             }
             let _ = fs::remove_file(&run.snapshot);
+            if let Some(path) = &run.resume_file {
+                let _ = fs::remove_file(path);
+            }
         }
     }
 }
