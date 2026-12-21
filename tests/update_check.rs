@@ -19,22 +19,24 @@ fn sample_release(tag: &str) -> ReleaseInfo {
         published_at: "2026-12-21T04:00:00Z".into(),
         prerelease: false,
         draft: false,
-        assets: vec![
-            ReleaseAsset {
-                name: format!("enginepk-{tag}-windows-x64.zip"),
-                browser_download_url: format!(
-                    "https://github.com/Gumingjie0312/EnginePK/releases/download/{tag}/enginepk-{tag}-windows-x64.zip"
-                ),
-                size: 5_000_000,
-            },
-            ReleaseAsset {
-                name: format!("enginepk-{tag}-linux-x64.tar.gz"),
-                browser_download_url: format!(
-                    "https://github.com/Gumingjie0312/EnginePK/releases/download/{tag}/enginepk-{tag}-linux-x64.tar.gz"
-                ),
-                size: 4_000_000,
-            },
-        ],
+        // 六个平台的资产都放进来：测试在 Windows / Linux / macOS 的 CI 上都能找到当前平台的包。
+        assets: [
+            "windows-x64.zip",
+            "windows-arm64.zip",
+            "linux-x64.tar.gz",
+            "linux-arm64.tar.gz",
+            "macos-arm64.tar.gz",
+            "macos-x64.tar.gz",
+        ]
+        .iter()
+        .map(|suffix| ReleaseAsset {
+            name: format!("enginepk-{tag}-{suffix}"),
+            browser_download_url: format!(
+                "https://github.com/Gumingjie0312/EnginePK/releases/download/{tag}/enginepk-{tag}-{suffix}"
+            ),
+            size: 4_000_000,
+        })
+        .collect(),
     }
 }
 
@@ -141,7 +143,11 @@ fn parse_release_response_validates_github_json() {
         "draft": false,
         "assets": [
             {"name": "enginepk-0.3.0-windows-x64.zip", "browser_download_url": "https://example.invalid/dl/win.zip", "size": 123},
-            {"name": "enginepk-0.3.0-linux-x64.tar.gz", "browser_download_url": "https://example.invalid/dl/linux.tgz", "size": 456}
+            {"name": "enginepk-0.3.0-windows-arm64.zip", "browser_download_url": "https://example.invalid/dl/win-arm.zip", "size": 123},
+            {"name": "enginepk-0.3.0-linux-x64.tar.gz", "browser_download_url": "https://example.invalid/dl/linux.tgz", "size": 456},
+            {"name": "enginepk-0.3.0-linux-arm64.tar.gz", "browser_download_url": "https://example.invalid/dl/linux-arm.tgz", "size": 456},
+            {"name": "enginepk-0.3.0-macos-arm64.tar.gz", "browser_download_url": "https://example.invalid/dl/mac-arm.tgz", "size": 789},
+            {"name": "enginepk-0.3.0-macos-x64.tar.gz", "browser_download_url": "https://example.invalid/dl/mac-x64.tgz", "size": 789}
         ],
         "extra_field_from_github": {"ignored": true}
     }"#;
@@ -149,7 +155,7 @@ fn parse_release_response_validates_github_json() {
     assert_eq!(info.latest_tag, "v0.3.0");
     assert!(info.update_available);
     assert_eq!(info.notes, "notes");
-    assert_eq!(info.assets.len(), 2);
+    assert_eq!(info.assets.len(), 6);
     assert!(info.download_url.is_some());
 
     // 草稿 / 缺 tag / 非法 JSON 都给出可读错误而不是 panic。

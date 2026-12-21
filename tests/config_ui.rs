@@ -250,7 +250,10 @@ fn run_snapshot_bakes_record_dirs_to_absolute_paths() {
         }
     }))
     .unwrap();
-    let base = Path::new("D:/example/enginepk");
+    // 用系统临时目录构造绝对路径基：Windows 的 `D:/...` 在 Unix 上并不是绝对路径。
+    let temp_root = std::env::temp_dir().join("enginepk-config-ui-bake");
+    let base_buf = temp_root.join("install");
+    let base = base_buf.as_path();
     let resolved = config.resolve(base).unwrap();
     let snapshot = resolved.to_config();
     let expected_red = base.join("records/red_win");
@@ -265,7 +268,8 @@ fn run_snapshot_bakes_record_dirs_to_absolute_paths() {
     assert!(Path::new(&snapshot.game.record_dirs.red_win).is_absolute());
 
     // 快照写到任意临时目录后再被 CLI 读取：棋谱目录仍指向原来的安装目录。
-    let snapshot_base = Path::new("C:/Temp/enginepk/runs");
+    let snapshot_base_buf = temp_root.join("runs");
+    let snapshot_base = snapshot_base_buf.as_path();
     let again = snapshot.resolve(snapshot_base).unwrap();
     assert_eq!(again.record_dirs.red_win, expected_red);
     assert_eq!(again.record_dirs.black_win, expected_black);
@@ -274,7 +278,11 @@ fn run_snapshot_bakes_record_dirs_to_absolute_paths() {
 
     // 绝对棋谱目录原样保留。
     let mut absolute = config.clone();
-    absolute.game.record_dirs.red_win = "E:/custom/win".into();
+    let absolute_red = base.join("custom-win");
+    absolute.game.record_dirs.red_win = absolute_red.to_string_lossy().into_owned();
     let snapshot = absolute.resolve(base).unwrap().to_config();
-    assert_eq!(snapshot.game.record_dirs.red_win, "E:/custom/win");
+    assert_eq!(
+        Path::new(&snapshot.game.record_dirs.red_win),
+        absolute_red.as_path()
+    );
 }
