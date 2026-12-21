@@ -18,6 +18,7 @@ pub mod match_runner;
 pub mod record_view;
 pub mod schedule;
 pub mod session;
+pub mod update;
 pub mod variant;
 
 pub use config::{AppConfig, GameConfig, ResolvedConfig};

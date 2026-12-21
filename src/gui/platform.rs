@@ -45,3 +45,38 @@ pub fn pick_record_files() -> Option<Vec<PathBuf>> {
         .add_filter("所有文件", &["*"])
         .pick_files()
 }
+
+/// 用系统默认浏览器打开一个 http(s) 链接（检查更新的发布页/下载链接）。
+pub fn open_url(url: &str) -> Result<(), String> {
+    let url = url.trim();
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err(format!("不是有效的 http(s) 链接：{url}"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| format!("无法启动默认浏览器：{error}"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| format!("无法启动默认浏览器：{error}"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| format!("无法启动默认浏览器：{error}"))
+    }
+}

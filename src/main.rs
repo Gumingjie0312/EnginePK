@@ -43,8 +43,17 @@ enum Command {
     Validate,
     /// 新建示例/空白配置
     Init(InitArgs),
+    /// 检查 GitHub Releases 是否有新版本（只查询，不自动下载）
+    CheckUpdate(CheckUpdateArgs),
     /// 测试用 UCI 模拟器（用于界面演示、端到端测试；不是棋力引擎，不在配置中预置）
     MockUci(enginepk::engine::mock::MockArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+struct CheckUpdateArgs {
+    /// 输出 JSON（供脚本读取）
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -193,6 +202,54 @@ fn real_main() -> Result<()> {
         Command::Engines => list_engines(&cli),
         Command::Validate => validate_command(&cli),
         Command::Init(args) => init_command(args.clone()),
+        Command::CheckUpdate(args) => check_update_command(args.clone()),
+    }
+}
+
+/// `enginepk check-update`：查询 GitHub Releases 的最新正式版并与当前版本比较。
+fn check_update_command(args: CheckUpdateArgs) -> Result<()> {
+    match enginepk::update::check_for_update() {
+        Ok(info) => {
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&info)?);
+            } else {
+                println!("EnginePK 当前版本：v{}", info.current_version);
+                println!("GitHub 仓库：{}", enginepk::update::REPO_URL);
+                println!("最新 Release：{}（{}）", info.latest_tag, info.release_name);
+                if !info.published_at.is_empty() {
+                    println!("发布时间：{}", info.published_at);
+                }
+                if info.update_available {
+                    println!(
+                        "发现新版本：v{}（当前 v{}）",
+                        info.latest_version, info.current_version
+                    );
+                    println!("发布页面：{}", info.release_url);
+                    match &info.download_url {
+                        Some(url) => println!("当前平台下载：{url}"),
+                        None => {
+                            println!("没有找到匹配当前平台的下载包，请打开 Release 页面手动选择。")
+                        }
+                    }
+                } else {
+                    println!("已是最新版本。");
+                }
+            }
+            Ok(())
+        }
+        Err(error) => {
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "error": error,
+                        "current_version": enginepk::update::CURRENT_VERSION,
+                        "repository": enginepk::update::REPO_URL,
+                    })
+                );
+            }
+            Err(anyhow!("检查更新失败：{error}"))
+        }
     }
 }
 

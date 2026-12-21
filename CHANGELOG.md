@@ -1,5 +1,26 @@
 # 更新日志 / Changelog
 
+## 0.3.0 — 2026-12-21
+
+新增 **版本显示** 与 **检查更新**（数据源：GitHub Releases，仓库 <https://github.com/Gumingjie0312/EnginePK>）。
+
+### 新增
+
+- **版本显示**：顶栏 EnginePK 标志旁显示当前版本（`v0.3.0`，悬停提示当前版本与“系统”菜单可检查更新）；“系统”菜单底部新增“关于与更新”，显示 `EnginePK 当前版本 v0.3.0`、GitHub 仓库链接与“复制仓库链接”；`enginepk --version` 输出 `enginepk 0.3.0`。
+- **检查更新（GUI）**：“系统 → 关于与更新 → 检查更新”。在后台线程请求 GitHub Releases 最新正式版（`https://api.github.com/repos/Gumingjie0312/EnginePK/releases/latest`），不阻塞界面；与当前版本按版本号比较（`v0.3.0` / `0.2.1` / 旧式 `v0.1beta` 等 tag 均可解析，预发布排在同号正式版之前）：
+  - 有新版：显示新版本号、发布时间、Release 说明摘要，以及“下载新版本”（自动匹配当前平台资产）、“打开发布页面”、“复制下载链接”；
+  - 已是最新：提示“已是最新版本”，并可打开 Releases 页面；
+  - 无网络 / 404（尚无 Release）/ 403 限流 / 非法 JSON：给出中文错误说明，不会崩溃。
+  - 只查询，不会自动下载或安装；Windows 用系统默认浏览器打开链接（`cmd /C start`），macOS `open`，Linux `xdg-open`。
+- **检查更新（CLI）**：`enginepk check-update [--json]` 打印当前版本、最新 tag、是否有更新、发布页面与当前平台下载链接；`--json` 输出完整结构化结果。网络/限流/404 以非零退出码和中文说明返回。环境变量 `ENGINEPK_UPDATE_API` 可覆盖请求 URL（自建代理/测试）。
+- **TLS**：为访问 `https://api.github.com`，`ureq` 启用 `tls`（rustls + webpki-roots）；云库仍走原来的 HTTP 端点。
+- **测试**：新增 `tests/update_check.rs`（版本解析/排序、Release 解析、平台资产匹配、本地 HTTP 服务模拟 200/404/坏 JSON、真实 GitHub Releases 联网测试默认忽略）。`cargo test --all-targets` 现为 **66 项通过、2 项忽略**；两项联网测试单独运行均通过（合计 68 项通过）。
+
+### 升级说明
+
+- 兼容 0.2.0 的 `config.json`、棋谱与 `match_session.json`，无需迁移。
+- 发布标签 `v0.3.0`；Windows 包 `enginepk-0.3.0-windows-x64.zip`；GitHub Release workflow 同步更新为 0.3.0 的包名与说明。
+
 ## 0.2.0 — 2026-12-21
 
 首个稳定版（接替 0.1.0-beta 测试版）。完整修复了 0.1beta 收到的四个使用反馈，并按“全部功能”做了自动化 + CLI + 窗口实跑测试。

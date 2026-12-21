@@ -62,6 +62,22 @@ impl GuiApp {
                 .circle_filled(mark_rect.center(), 2.5, Color32::from_rgb(246, 200, 95));
             ui.add_space(2.0);
             ui.label(RichText::new("EnginePK").size(17.0).strong().color(p.text));
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("v{}", crate::update::CURRENT_VERSION))
+                    .size(10.0)
+                    .color(p.muted),
+            )
+            .on_hover_text(i18n::pick(
+                format!(
+                    "当前版本 EnginePK {} · 在“系统”菜单可检查更新",
+                    crate::update::CURRENT_VERSION
+                ),
+                format!(
+                    "Current version EnginePK {} · Check for updates in the System menu",
+                    crate::update::CURRENT_VERSION
+                ),
+            ));
             ui.add_space(3.0);
             ui.separator();
             ui.add_space(2.0);
@@ -236,7 +252,7 @@ impl GuiApp {
             MenuKind::Board => 440.0,
             MenuKind::Theme => 420.0,
             MenuKind::Modules => 520.0,
-            MenuKind::System => 460.0,
+            MenuKind::System => 500.0,
         };
         let mut close = false;
         // 不使用遮罩层：界面保持原亮度，弹窗内控件直接接收点击；
@@ -1024,6 +1040,226 @@ impl GuiApp {
             ))
             .size(10.8)
             .color(p.muted),
+        );
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+        self.about_and_update_section(ui);
+    }
+
+    /// “系统”菜单底部：当前版本显示 + GitHub Releases 检查更新。
+    /// 更新请求在后台线程发往 api.github.com（不阻塞 UI）；只查询与展示，不自动下载/安装。
+    fn about_and_update_section(&mut self, ui: &mut Ui) {
+        let p = theme::p();
+        ui.label(
+            RichText::new(i18n::t("关于与更新", "About & Updates"))
+                .size(11.5)
+                .strong()
+                .color(p.text_soft),
+        );
+        ui.add_space(3.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(i18n::pick(
+                    format!("EnginePK 当前版本 v{}", crate::update::CURRENT_VERSION),
+                    format!("EnginePK version v{}", crate::update::CURRENT_VERSION),
+                ))
+                .size(11.5)
+                .strong()
+                .color(p.text),
+            );
+            ui.label(
+                RichText::new(crate::update::REPO_URL)
+                    .size(10.5)
+                    .color(p.muted),
+            );
+            if ui
+                .small_button(i18n::t("复制仓库链接", "Copy repo link"))
+                .clicked()
+            {
+                ui.ctx().copy_text(crate::update::REPO_URL.to_string());
+                self.set_notice(
+                    i18n::t(
+                        "已复制 GitHub 仓库链接。",
+                        "Repository link copied to the clipboard.",
+                    ),
+                    false,
+                );
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    !self.update_checking,
+                    secondary_button(i18n::t("检查更新", "Check for updates"), 96.0),
+                )
+                .on_hover_text(i18n::t(
+                    "从 GitHub Releases 获取 EnginePK 的最新发布，并与当前版本比较",
+                    "Fetch the latest EnginePK release from GitHub Releases and compare it with this version",
+                ))
+                .clicked()
+            {
+                self.start_update_check();
+            }
+            if self.update_checking {
+                ui.add(egui::Spinner::new().size(12.0).color(p.jade));
+                ui.label(
+                    RichText::new(i18n::t(
+                        "正在从 GitHub Releases 获取最新版本…",
+                        "Checking GitHub Releases…",
+                    ))
+                    .size(11.0)
+                    .color(p.muted),
+                );
+            } else if self.update_result.is_none() {
+                ui.label(
+                    RichText::new(i18n::t(
+                        "尚未检查更新。",
+                        "Not checked yet.",
+                    ))
+                    .size(11.0)
+                    .color(p.muted),
+                );
+            }
+        });
+        match self.update_result.clone() {
+            Some(Ok(info)) if info.update_available => {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(i18n::pick(
+                        format!(
+                            "发现新版本 {}（当前 v{}）",
+                            info.latest_tag, info.current_version
+                        ),
+                        format!(
+                            "New version {} available (current v{})",
+                            info.latest_tag, info.current_version
+                        ),
+                    ))
+                    .size(12.0)
+                    .strong()
+                    .color(p.jade),
+                );
+                if !info.published_at.trim().is_empty() {
+                    ui.label(
+                        RichText::new(i18n::pick(
+                            format!("发布时间：{}", info.published_at),
+                            format!("Published: {}", info.published_at),
+                        ))
+                        .size(10.5)
+                        .color(p.muted),
+                    );
+                }
+                if !info.notes.trim().is_empty() {
+                    let excerpt = info.notes.lines().take(6).collect::<Vec<_>>().join("\n");
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(truncate_chars(&excerpt, 420))
+                                .size(10.8)
+                                .color(p.text_soft),
+                        )
+                        .wrap(),
+                    );
+                }
+                let download = info.download_url.clone();
+                let target_download = download.clone().unwrap_or_else(|| info.release_url.clone());
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add(primary_button(
+                            if download.is_some() {
+                                i18n::t("下载新版本", "Download")
+                            } else {
+                                i18n::t("打开发布页面", "Open release page")
+                            },
+                            108.0,
+                        ))
+                        .on_hover_text(&target_download)
+                        .clicked()
+                    {
+                        self.open_external_url(&target_download);
+                    }
+                    if download.is_some()
+                        && ui
+                            .add(secondary_button(
+                                i18n::t("打开发布页面", "Release page"),
+                                100.0,
+                            ))
+                            .clicked()
+                    {
+                        self.open_external_url(&info.release_url);
+                    }
+                    if ui
+                        .add(secondary_button(i18n::t("复制下载链接", "Copy link"), 96.0))
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(target_download.clone());
+                        self.set_notice(
+                            i18n::t(
+                                "已复制新版本下载链接。",
+                                "Download link copied to the clipboard.",
+                            ),
+                            false,
+                        );
+                    }
+                });
+            }
+            Some(Ok(info)) => {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(i18n::pick(
+                        format!(
+                            "已是最新版本（当前 v{}；GitHub 最新发布 {}）",
+                            info.current_version, info.latest_tag
+                        ),
+                        format!(
+                            "You're up to date (current v{}; latest release {})",
+                            info.current_version, info.latest_tag
+                        ),
+                    ))
+                    .size(11.5)
+                    .color(p.jade),
+                );
+                if ui
+                    .small_button(i18n::t("打开 Releases 页面", "Open releases page"))
+                    .clicked()
+                {
+                    self.open_external_url(&info.release_url);
+                }
+            }
+            Some(Err(error)) => {
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(i18n::pick(
+                            format!("检查更新失败：{error}"),
+                            format!("Update check failed: {error}"),
+                        ))
+                        .size(11.0)
+                        .color(p.red_soft),
+                    )
+                    .wrap(),
+                );
+                ui.label(
+                    RichText::new(i18n::t(
+                        "可稍后重试，或直接打开 GitHub Releases 页面手动查看。",
+                        "Try again later, or open the GitHub Releases page manually.",
+                    ))
+                    .size(10.5)
+                    .color(p.muted),
+                );
+            }
+            None => {}
+        }
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(i18n::t(
+                "检查更新通过 GitHub Releases API（api.github.com）获取最新正式发布；只查询，不会自动下载或安装。",
+                "Update checks query the GitHub Releases API (api.github.com) for the latest stable release; nothing is downloaded or installed automatically.",
+            ))
+            .size(10.2)
+            .color(p.faint),
         );
     }
 

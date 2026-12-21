@@ -137,6 +137,16 @@ GuiApp::start_match
 - `RecordView { title, source, name, index, red, black, result, result_label, termination, detail, date, event, rule, initial_fen, final_fen, moves, notations, positions }`：`from_imported(&ImportedPosition)` 用 `apply_legal` 重放合法 ICCS 着法并生成 `positions`（长度 = moves + 1）与中文 `notations`；`from_file(path)` 支持多局（返回 `Vec<RecordView>`）；`step_count()/position_at(step)/last_move_at(step)`。
 - `ArchivedRecord { path, file_name, category, modified, size }` 与 `scan_record_dirs(&[(label, &Path)])`：只收 `.pgn/.txt/.json`，同文件去重（扁平目录模式），修改时间新在前。
 
+### 3.11 `src/update.rs`（版本显示与检查更新）
+
+- 常量：`REPO_OWNER = "Gumingjie0312"`、`REPO_NAME = "EnginePK"`、`REPO_URL`、`RELEASES_URL`、`LATEST_RELEASE_API_URL = "https://api.github.com/repos/Gumingjie0312/EnginePK/releases/latest"`、`RELEASES_API_URL`、`CURRENT_VERSION = env!("CARGO_PKG_VERSION")`。
+- 纯函数：`parse_version(text) -> Option<ParsedVersion { major, minor, patch, stable }>`（支持 `v0.3.0`、`0.2.1`、`0.3.0-rc.1`、旧式 `v0.1beta`；预发布排在同号正式版前）；`is_newer(latest, current) -> bool`；`platform_asset_needle()`（如 `-windows-x64.`）/`pick_download_asset(assets)`；`evaluate_release(&ReleaseInfo, current) -> UpdateInfo`；`parse_release_response(body, current)`（拒绝草稿/缺 `tag_name`/坏 JSON）。
+- `UpdateInfo { current_version, latest_tag, latest_version, release_name, release_url, notes, published_at, prerelease, update_available, download_url: Option<String>, assets: Vec<ReleaseAsset> }`，`ReleaseInfo` 只声明 GitHub Releases 用到的子集（`#[serde(default)]` 容错）。
+- 网络：`check_for_update()` → `check_from_url(&endpoint(), CURRENT_VERSION)`，`ureq` Agent（connect 6s / read 12s / write 6s，UA `EnginePK/<版本>`，`Accept: application/vnd.github+json`）。非 2xx 映射为中文说明（404 = 仓库还没有已发布的正式版；403 = 可能触发未认证速率限制；429 = 过于频繁）。`ENGINEPK_UPDATE_API` 环境变量可覆盖 URL（自建代理/测试；本地 HTTP 服务测试走这条路径）。TLS 由 `ureq` 的 `tls` feature（rustls + webpki-roots）提供。
+- CLI：`enginepk check-update [--json]`（`main.rs::check_update_command`）——成功打印当前版本、最新 Release、是否有更新/发布页面/当前平台下载地址，`--json` 输出 `UpdateInfo`；失败 `Err(anyhow!("检查更新失败：…"))`（非零退出码），`--json` 时先输出 `{"error", "current_version", "repository"}`。
+- GUI（`gui/app.rs` + `gui/modules.rs`）：`GuiApp { update_checking: bool, update_result: Option<Result<UpdateInfo, String>> }`；`WorkerMsg::UpdateFinished { result }` 由后台线程返回（`start_update_check()` 克隆 `worker_tx`/`ctx` 起线程调 `crate::update::check_for_update()`）；`poll_workers` 收到结果后取消 `update_checking` 并设置 `notice`（发现新版/已是最新/失败）。`update_checking` 为真时 `poll_workers` 以 80ms 周期 `request_repaint_after` 维持 spinner 动画。
+- 顶栏 `menu_bar` 在 EnginePK 字标后显示 `v{CURRENT_VERSION}`（悬停说明与“系统”菜单入口）；`menu_system` 末尾调用 `about_and_update_section`：显示当前版本、`REPO_URL`、“复制仓库链接”、“检查更新”按钮（检查中 spinner + 文案）；`Some(Ok(info))` 且 `update_available` 时显示新版本号/发布时间/正文前 6 行摘要（`truncate_chars(…, 420)`）与“下载新版本 / 打开发布页面 / 复制下载链接”，已是最新显示提示与 Releases 页面按钮，`Some(Err)` 显示红色错误 + 重试建议。链接经 `gui/platform.rs::open_url(url)` 用系统默认浏览器打开（Windows `cmd /C start "" url`（CREATE_NO_WINDOW）；macOS `open`；其它 Unix `xdg-open`；只接受 http/https）。只查询，不自动下载/安装。
+
 ## 4. JSONL 事件契约
 
 所有事件有 `type`；字段定义见 `src/events.rs`：

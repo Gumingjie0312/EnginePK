@@ -17,6 +17,7 @@ use crate::session::{
     recover_legacy_temp_records, resolve_record_dir, MatchSession, SessionCurrentGame,
     SessionGameRow, SessionMove, SessionStatus, SESSION_FILE_NAME, SESSION_SCHEMA_VERSION,
 };
+use crate::update::UpdateInfo;
 use crate::variant::xiangqi::notation::piece_short_name;
 use crate::variant::xiangqi::{
     board::{file_of, rank_of, square},
@@ -280,6 +281,10 @@ enum WorkerMsg {
         query_id: u64,
         results: Vec<CloudResult>,
     },
+    /// 检查 GitHub Releases 的结果（在后台线程中请求，不阻塞界面）。
+    UpdateFinished {
+        result: Result<UpdateInfo, String>,
+    },
 }
 
 fn hide_console(_command: &mut Command) {
@@ -542,6 +547,10 @@ pub struct GuiApp {
     rename_engine: Option<(String, String)>,
     /// 已完成盘次的累计用时（毫秒，来自 CLI 的 MatchEnd 事件；写入任务存档）。
     elapsed_ms: u64,
+    /// 是否正在后台检查 GitHub Releases 更新。
+    update_checking: bool,
+    /// 最近一次检查更新的结果（`None` = 还没检查过）。
+    update_result: Option<Result<UpdateInfo, String>>,
 }
 
 impl GuiApp {
@@ -687,6 +696,8 @@ impl GuiApp {
             archive_records: Vec::new(),
             rename_engine: None,
             elapsed_ms: 0,
+            update_checking: false,
+            update_result: None,
         };
         let theme_name = app.config.ui.theme.clone();
         let density = app.config.ui.density.clone();
@@ -1373,10 +1384,37 @@ impl GuiApp {
                         self.cloud_results = results;
                     }
                 }
+                WorkerMsg::UpdateFinished { result } => {
+                    self.update_checking = false;
+                    match &result {
+                        Ok(info) if info.update_available => {
+                            self.set_notice(
+                                format!(
+                                    "发现新版本 {}（当前 v{}）。打开“系统”菜单可查看发布说明并下载。",
+                                    info.latest_tag, info.current_version
+                                ),
+                                false,
+                            );
+                        }
+                        Ok(info) => {
+                            self.set_notice(
+                                format!(
+                                    "已是最新版本（v{}；GitHub 最新发布 {}）。",
+                                    info.current_version, info.latest_tag
+                                ),
+                                false,
+                            );
+                        }
+                        Err(error) => {
+                            self.set_notice(format!("检查更新失败：{error}"), true);
+                        }
+                    }
+                    self.update_result = Some(result);
+                }
             }
         }
         // 每帧给引擎输出线程一个重绘机会；UI 不阻塞等对局。
-        if self.running.is_some() || self.cloud_running {
+        if self.running.is_some() || self.cloud_running || self.update_checking {
             ctx.request_repaint_after(Duration::from_millis(80));
         }
     }
@@ -2666,6 +2704,42 @@ impl GuiApp {
             return;
         };
         self.load_board_position(&result.fen, format!("来自云库结果：{}", result.source));
+    }
+
+    /// 在后台线程请求 GitHub Releases 的最新正式版；结果通过 `WorkerMsg::UpdateFinished` 回到 UI。
+    fn start_update_check(&mut self) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        self.update_result = None;
+        let tx = self.worker_tx.clone();
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let result = crate::update::check_for_update();
+            let _ = tx.send(WorkerMsg::UpdateFinished { result });
+            ctx.request_repaint();
+        });
+    }
+
+    /// 用系统默认浏览器打开链接（发布页面 / 下载地址）。
+    fn open_external_url(&mut self, url: &str) {
+        match super::platform::open_url(url) {
+            Ok(()) => self.set_notice(
+                i18n::pick(
+                    format!("已在浏览器中打开 {url}"),
+                    format!("Opened {url} in your browser"),
+                ),
+                false,
+            ),
+            Err(error) => self.set_notice(
+                i18n::pick(
+                    format!("无法打开浏览器：{error}。链接：{url}"),
+                    format!("Could not open a browser: {error}. Link: {url}"),
+                ),
+                true,
+            ),
+        }
     }
 
     fn empty_engines(&self, ui: &mut Ui) {

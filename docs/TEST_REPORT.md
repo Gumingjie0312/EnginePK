@@ -1,9 +1,10 @@
-# EnginePK 0.2.0 全功能测试报告
+# EnginePK 全功能测试报告（0.2.0 / 0.3.0）
 
 - 测试日期：2026-12-21
 - 测试环境：Windows 11 专业版（NT 10.0.26300），x64；Rust 1.100.1 / Cargo 1.100.1（GNU 工具链）
-- 被测版本：0.2.0（release 构建，`cargo build --release --bins`）
-- 结论：**通过**。自动化测试 59 项通过 + 1 项联网测试（单独运行通过，合计 60 项通过）；CLI 黑盒矩阵 72 项断言全部通过；GUI 全部功能按清单实跑通过。测试期间发现 1 个真实缺陷（“棋谱”设置文件夹文本框不保存输入），已修复、回归并纳入本版本。
+- 被测版本：0.2.0 全功能基线；0.3.0 增补（版本显示 + 检查更新）见第 6 节。均为 release 构建。
+- 结论：**通过**。0.2.0：自动化测试 59 项通过 + 1 项联网测试（单独运行通过，合计 60 项通过）；CLI 黑盒矩阵 72 项断言全部通过；GUI 全部功能按清单实跑通过。测试期间发现 1 个真实缺陷（“棋谱”设置文件夹文本框不保存输入），已修复、回归并纳入该版本。
+- 0.3.0 增补：新增 `tests/update_check.rs`（7 通过 + 1 联网 ignored）；全量 `cargo test --all-targets` 为 **66 项通过、2 项忽略**（两项联网测试单独运行均通过，合计 68 项通过）；`enginepk check-update` 与 GUI 检查更新实跑通过（最新版本 / 发现新版本 / 失败三种状态），详见第 6 节。
 
 ## 1. 自动化测试（`cargo test --all-targets`）
 
@@ -180,3 +181,28 @@
 - “选择…”原生文件夹对话框：已打开验证，但未在系统对话框里完成逐级目录点选（直接文本编辑路径已实测通过）。
 - 其它 5 种语言的下拉/组合控件布局：只验证了语言切换后 `ui.language` 与界面切换（见 3.5），没有逐语言逐按钮截图核对翻译完整性。
 - 多平台：Windows x64 为主机全量测试；Linux/macOS 仍由 CI 做编译检查（未在对应系统启动窗口）。
+## 6. 0.3.0 增补：版本显示与检查更新
+
+### 6.1 自动化与 CLI
+
+- 新增 `tests/update_check.rs`：**7 项通过 + 1 项联网测试（默认忽略）**。覆盖 `parse_version`（`v0.3.0`/`0.3`/`v0.3.0-rc.1`/旧式 `v0.1beta`/build metadata/非法输入）、`is_newer`（正式版 > 同号预发布；旧 beta 不算更新）、`evaluate_release`（有更新/已最新/领先版本/缺资产与缺元数据的降级）、`parse_release_response`（GitHub JSON 样例、草稿/缺 tag/坏 JSON 报错）、本地 HTTP 服务模拟的 `check_from_url` 200/404/坏 JSON。全量 `cargo test --all-targets`：**66 passed, 2 ignored**。
+- 联网 ignored 测试：`cargo test --test update_check -- --ignored --nocapture` → `current=0.3.0 latest=v0.1beta available=false ... ok`（访问 `api.github.com` 成功；验证时 GitHub 上最新 Release 仍是 v0.1beta）；云库 ignored 测试同前通过。
+- CLI 实跑（最终 release `dist/enginepk.exe`，0.3.0）：
+  - `enginepk --version` → `enginepk 0.3.0`
+  - `enginepk check-update` → 打印“EnginePK 当前版本：v0.3.0 / GitHub 仓库：… / 最新 Release：v0.1beta（EnginePK v0.1beta）/ 发布时间 / 已是最新版本。”，退出码 0。
+  - `enginepk check-update --json` → 可被 `ConvertFrom-Json` 解析，`current_version=0.3.0`、`latest_tag=v0.1beta`、`update_available=false`、含 `release_url/notes/assets/download_url`。
+  - 用本地替身（`ENGINEPK_UPDATE_API=http://127.0.0.1:18765/latest` 返回 v9.9.9）→ 输出“发现新版本：v9.9.9（当前 v0.3.0）…当前平台下载：…”；最终发布版重新用未注入端点的构建（确认二进制不含 18765 端口，默认请求真实 GitHub）。
+
+### 6.2 GUI 实跑（0.3.0 release 构建）
+
+| 检查项 | 结果 |
+|---|---|
+| 顶栏 EnginePK 字标旁显示 `v0.3.0`，悬停提示当前版本与“系统”菜单入口 | 通过 |
+| “系统 → 关于与更新”：显示“EnginePK 当前版本 v0.3.0”、`https://github.com/Gumingjie0312/EnginePK`、“复制仓库链接”按钮、“检查更新”按钮，未检查时显示“尚未检查更新。” | 通过（截图 gui-about-update.png） |
+| 点击“检查更新”（真实 GitHub）→ 完成后显示“已是最新版本（当前 v0.3.0；GitHub 最新发布 v0.1beta）”、“打开 Releases 页面”按钮；顶部通知同步提示 | 通过（截图 gui-update-check.png） |
+| 发现新版本分支（构建时注入本地替身端点返回 v9.9.9）→ 显示“发现新版本 v9.9.9（当前 v0.3.0）”、发布时间、Release 说明摘要，出现“下载新版本 / 打开发布页面 / 复制下载链接”三个按钮；顶部通知“发现新版本 v9.9.9（当前 v0.3.0）…” | 通过（截图 gui-update-available.png，为测试用假发布数据） |
+| “复制下载链接”→ 剪贴板为替身返回的当前平台下载地址（`…/enginepk-9.9.9-windows-x64.zip`） | 通过 |
+| 失败分支：停掉替身服务后再点“检查更新”→ 面板显示红色“检查更新失败：无法连接 GitHub：http://127.0.0.1:18765/latest: Connection Failed…”并可稍后重试；界面不崩溃 | 通过 |
+| 只查询、不自动下载或安装（代码路径只发 GET `/releases/latest` 并在点击时打开链接） | 通过 |
+
+说明：该功能仅使用 `api.github.com` 公共只读接口，未认证请求受 GitHub 速率限制（403 时界面会给出提示）；不会下载/执行任何资产。

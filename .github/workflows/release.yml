@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to create (for example v0.2.0)'
+        description: 'Release tag to create (for example v0.3.0)'
         required: true
-        default: 'v0.2.0'
+        default: 'v0.3.0'
         type: string
 
 permissions:
@@ -34,32 +34,32 @@ jobs:
             os: windows-latest
             target: x86_64-pc-windows-msvc
             suffix: .exe
-            archive: enginepk-0.2.0-windows-x64.zip
+            archive: enginepk-0.3.0-windows-x64.zip
           - name: windows-arm64
             os: windows-11-arm
             target: aarch64-pc-windows-msvc
             suffix: .exe
-            archive: enginepk-0.2.0-windows-arm64.zip
+            archive: enginepk-0.3.0-windows-arm64.zip
           - name: linux-x64
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             suffix: ''
-            archive: enginepk-0.2.0-linux-x64.tar.gz
+            archive: enginepk-0.3.0-linux-x64.tar.gz
           - name: linux-arm64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             suffix: ''
-            archive: enginepk-0.2.0-linux-arm64.tar.gz
+            archive: enginepk-0.3.0-linux-arm64.tar.gz
           - name: macos-arm64
             os: macos-latest
             target: aarch64-apple-darwin
             suffix: ''
-            archive: enginepk-0.2.0-macos-arm64.tar.gz
+            archive: enginepk-0.3.0-macos-arm64.tar.gz
           - name: macos-x64
             os: macos-latest
             target: x86_64-apple-darwin
             suffix: ''
-            archive: enginepk-0.2.0-macos-x64.tar.gz
+            archive: enginepk-0.3.0-macos-x64.tar.gz
 
     steps:
       - name: Check out source
@@ -145,29 +145,27 @@ jobs:
           prerelease: true
           generate_release_notes: true
           body: |
-            ## EnginePK 0.2.0
+            ## EnginePK 0.3.0
 
-            0.1beta 之后的首个稳定版。重点修复：引擎显示名称被探测覆盖；关闭重开后无法继续上次对局（新增 `match_session.json` 任务存档与 `enginepk run --resume`）；历史棋谱无法打开预览（新增“查看”/历史棋谱列表/预览窗口，TXT 中文着法可回放）；对局记录显示不全、无法向上滚动；棋谱被写进 `%TEMP%`；以及“棋谱”设置中文件夹文本框不保存输入。
+            新增 **版本显示** 与 **检查更新**（数据源：GitHub Releases）。
+
+            ### 0.3.0 新增
+
+            - 顶栏显示当前版本号（`v0.3.0`）；“系统 → 关于与更新”显示版本、仓库链接与更新检查结果。
+            - “检查更新”：后台请求 GitHub Releases 最新正式版（api.github.com/repos/Gumingjie0312/EnginePK/releases/latest），按版本号比较；有新版时显示版本号、发布时间、说明摘要与“下载新版本 / 打开发布页面 / 复制下载链接”；已是最新或出错都有明确提示。只查询，不自动下载安装。
+            - CLI：`enginepk check-update [--json]`。
+            - 包含 0.2.0 的全部更新（引擎显示名称、续赛 `--resume`、棋谱预览、完整对局记录、棋谱目录修复等）。
 
             ### 下载 / Downloads
 
             | 平台 | 架构 | 文件 |
             |---|---|---|
-            | Windows | x64 | `enginepk-0.2.0-windows-x64.zip` |
-            | Windows | ARM64 | `enginepk-0.2.0-windows-arm64.zip` |
-            | Linux | x64 | `enginepk-0.2.0-linux-x64.tar.gz` |
-            | Linux | ARM64 | `enginepk-0.2.0-linux-arm64.tar.gz` |
-            | macOS | Apple Silicon | `enginepk-0.2.0-macos-arm64.tar.gz` |
-            | macOS | Intel | `enginepk-0.2.0-macos-x64.tar.gz` |
-
-            ### Highlights
-
-            - 引擎显示名称可自定义并在探测后保留；引擎卡片支持“改名”。
-            - 关闭重开后恢复上次对局记录并可“继续上次对局”，只下剩余盘次并累计成绩。
-            - 历史棋谱（PGN / JSON / TXT）可在窗口内打开预览、逐步/自动回放、载入棋盘。
-            - 对局记录完整着法可滚动回看，已完成对局逐条展开。
-            - 棋谱写入配置的棋谱目录（并自动找回旧版遗留在临时目录的棋谱）。
-            - 修复“棋谱”设置中文件夹文本输入框不保存的问题。
+            | Windows | x64 | `enginepk-0.3.0-windows-x64.zip` |
+            | Windows | ARM64 | `enginepk-0.3.0-windows-arm64.zip` |
+            | Linux | x64 | `enginepk-0.3.0-linux-x64.tar.gz` |
+            | Linux | ARM64 | `enginepk-0.3.0-linux-arm64.tar.gz` |
+            | macOS | Apple Silicon | `enginepk-0.3.0-macos-arm64.tar.gz` |
+            | macOS | Intel | `enginepk-0.3.0-macos-x64.tar.gz` |
 
             ### 使用 / Usage
 

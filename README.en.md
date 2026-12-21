@@ -7,7 +7,7 @@
 **Cross-platform Xiangqi (Chinese chess) UCI engine match runner: native window + standalone CLI.**  
 **EnginePK** is the English name and **机斗** is the Chinese name. Native Rust window for Windows / Linux / macOS. No engines are bundled.
 
-> Current version **0.2.0** · See [CHANGELOG.md](CHANGELOG.md) for changes · Full test report: [docs/TEST_REPORT.md](docs/TEST_REPORT.md).
+> Current version **0.3.0** · See [CHANGELOG.md](CHANGELOG.md) for changes · Full test report: [docs/TEST_REPORT.md](docs/TEST_REPORT.md).
 
 ![EnginePK main window: single-row settings bar, empty engine list, Xiangqi file coordinates](docs/screenshots/gui-main.png)
 
@@ -18,6 +18,8 @@
 ![Record preview: step/auto-play, click a Chinese move to jump, or load the position onto the board](docs/screenshots/gui-record-preview.png)
 
 ![Match history: all moves scroll, and every finished game is listed inline with a “View” button](docs/screenshots/gui-history-list.png)
+
+![Version display & update check: “System → About & Updates” shows v0.3.0 and the GitHub Releases check result](docs/screenshots/gui-update-check.png)
 
 ## Highlights
 
@@ -31,6 +33,7 @@
 - **Custom engine display names**: a display name entered when adding an engine is kept after probing instead of being overwritten by the engine's self-reported name; “Rename” on the engine card changes it at any time and saves it to `config.json`.
 - **Themes & layout**: Ink Jade / Midnight / Cinnabar / Paper themes and Comfortable / Compact density. Five modules can be enabled independently and placed in the left sidebar, main area or right sidebar. **“Engines & Parameters” is one truly integrated card**: selecting an engine expands Threads, Hash, pondering and all UCI options *inside that engine card*; there is no separate “Engine parameters” section or duplicate panel below. By default **Match History** and **Import & Cloud DB** are also in the lower left sidebar, while the main area keeps only the match console, board and thinking panels. Modules can still be moved freely from the Modules menu.
 - **Multilingual interface**: switch in System between **简体中文 / English / 日本語 / 한국어 / Tiếng Việt / ไทย / Русский**. Core interface strings are localized; longer untranslated descriptions fall back to English in non-Chinese languages. The choice is stored as `ui.language`, applies immediately and persists. Extra system fonts for Japanese, Korean, Thai, Cyrillic and Vietnamese are loaded automatically as fallbacks.
+- **Version display & update check**: the current version (e.g. `v0.3.0`) is shown next to the EnginePK mark in the top bar; the System menu's “About & Updates” section shows the version and a link to the [GitHub repository](https://github.com/Gumingjie0312/EnginePK). “Check for updates” queries GitHub Releases (`api.github.com/repos/Gumingjie0312/EnginePK/releases/latest`) in the background and compares versions: when a newer release exists it shows the tag, publish time and release-notes excerpt plus Download / Release page / Copy link buttons; up-to-date and error states are reported too. It only checks — nothing is downloaded or installed automatically. The CLI has the same check: `enginepk check-update [--json]`.
 - **New icon**: a minimal rounded jade tile with a single ivory Chinese-chess ring and one gold centre dot, with no text or decoration. It is used for the window / taskbar icon, the top-bar mark, this README and [`assets/icon.png`](assets/icon.png).
 - **Interactive board**: live match sync; when idle, click legal moves, undo/reset, freely place/erase pieces, or use the current legal position as the starting position.
 - **Import & cloud database**: import PGN (multiple games), JSON, FEN and TXT individually, in batch or by drag and drop; load initial or final positions onto the board. Query the Xiangqi cloud database and filter unbalanced positions with a Red-perspective score-gap threshold.
@@ -40,7 +43,7 @@
 
 ## Quick start (Windows x64)
 
-1. Download `enginepk-0.2.0-windows-x64.zip` from [GitHub Releases v0.2.0](https://github.com/Gumingjie0312/EnginePK/releases/tag/v0.2.0) (Windows x64), or use a local build in [`dist/`](dist/).
+1. Download `enginepk-0.3.0-windows-x64.zip` from [GitHub Releases v0.3.0](https://github.com/Gumingjie0312/EnginePK/releases/tag/v0.3.0) (Windows x64), or use a local build in [`dist/`](dist/).
 2. Run `enginepk-gui.exe`. The engine list is empty on first launch; keep `enginepk-gui.exe` and `enginepk.exe` in the same folder.
 3. In the left **Engines & Parameters** panel click “＋ Add engine”, choose a Xiangqi **UCI** engine executable of your own, then click “Add & probe”. At least **two participant profiles** must be added and selected before “Start Match” is enabled. Select an engine card and its Threads, Hash, pondering and engine-specific UCI options expand **inside that card**.
 4. The top bar is a **single settings row**: `EnginePK` followed by Engines / Match / Records / Board / Theme / Modules / System menus on the left; Games finished/total, phase badge and Start/Pause/Resume/Stop on the right. Settings popups never dim the background, do not block the rest of the menus, and their controls respond immediately.
@@ -110,6 +113,7 @@ Global options: `--config <FILE>` selects the configuration (when omitted, `conf
 | `probe --path <EXE> [--arg <ARG>]… [--timeout-sec 15] [--json]` | Launch and probe a UCI engine's id and all options; `--json` prints versioned JSON. |
 | `init [--output <FILE>] [--force] [--engine <EXE>]…` | Generate a configuration. Without `--engine` the engine list is empty; repeated `--engine` entries register selected engines as absolute paths without copying the files. |
 | `mock-uci <simulator args>` | A UCI simulator for GUI demos and automated tests only — **not a chess engine** and never preconfigured. |
+| `check-update [--json]` | Query the latest stable GitHub Release and compare it with the current version: prints the current version, latest tag, whether an update is available, release page and matching platform download URL (`--json` for machine-readable output). Query only — no download or install. Network/rate-limit/404 errors exit non-zero with a message. Set `ENGINEPK_UPDATE_API` to override the request URL (proxy/tests). |
 
 `run` options (override values from the config):
 
@@ -158,18 +162,18 @@ cargo fmt --all -- --check
 cargo build --release --bins
 ```
 
-- Automated tests: **59 passed, 1 ignored** (the live cloud test; it also passes when run separately, for 60 passing in total). Coverage includes seven rules (TianTian one-piece check loses on the seventh repetition, same-piece chase, chasing different pieces allowed, fivefold repetition draw, multi-piece limits etc.), automatic rule-option matching, fixed/swapped schedules, config defaults/validation, PGN/TXT/JSON records, import parsing, cloud score conversion, pondering/pause/abnormal-loss handling, plus resume (`--resume` plays only the remaining games with cumulative stats, scoreboard, clocks and colours matching a full run), match-session persistence, recovery of records left in the old temporary folder, TXT Chinese-notation replay, record previews and archived-record scanning.
+- Automated tests: **66 passed, 2 ignored** (the live cloud test and the live GitHub Releases check; both also pass when run separately, for 68 passing in total). Coverage includes seven rules (TianTian one-piece check loses on the seventh repetition, same-piece chase, chasing different pieces allowed, fivefold repetition draw, multi-piece limits etc.), automatic rule-option matching, fixed/swapped schedules, config defaults/validation, PGN/TXT/JSON records, import parsing, cloud score conversion, pondering/pause/abnormal-loss handling, plus resume (`--resume` plays only the remaining games with cumulative stats, scoreboard, clocks and colours matching a full run), match-session persistence, recovery of records left in the old temporary folder, TXT Chinese-notation replay, record previews and archived-record scanning, plus version parsing/comparison, GitHub Release JSON parsing, platform-asset picking and local HTTP 200/404/bad-JSON handling for the update checker (`tests/update_check.rs`).
 - Verified by running the Windows release: empty-engine default window, single-row settings bar, the seven-rule dropdown and selection, adding an external engine and auto-selecting `ChineseRule` / switching to TianTian and auto-selecting `SkyRule`, clickable settings without dimming (pondering/theme/system sleep), board coordinates and river, real Pikafish one-move mate (`--rule tian-tian`) and full games (ponder hit, timeout loss, three-format archive), the integrated engine-and-parameters card and seven-language fonts.
 - Windows is the full test / window-run host. Linux `x86_64-unknown-linux-gnu` and macOS `x86_64-apple-darwin` pass `cargo check --bins` (the window was not launched on those systems). CI: [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 - Linux build packages (Ubuntu/Debian example): `build-essential pkg-config libgl1-mesa-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libwayland-dev libfontconfig1-dev fonts-noto-cjk`. On macOS install Xcode Command Line Tools; Apple Silicon should rebuild with `aarch64-apple-darwin`.
 
 ## Automated GitHub Releases
 
-`.github/workflows/release.yml` runs on every `v*` tag push or manual `workflow_dispatch` (enter a tag such as `v0.2.0`):
+`.github/workflows/release.yml` runs on every `v*` tag push or manual `workflow_dispatch` (enter a tag such as `v0.3.0`):
 
 1. Six targets build and package in parallel: Windows x64, Windows ARM64, Linux x64, Linux ARM64, macOS Apple Silicon and macOS Intel. Windows artifacts are `.zip`; Linux/macOS artifacts are `.tar.gz`. Every archive contains both binaries, Chinese and English READMEs, the clean default config, icon, docs and samples.
 2. Windows x64, Linux x64 and macOS arm64 run the full `cargo test --locked --all-targets` suite first; the other targets are built natively or cross-compiled.
-3. After all builds succeed, `softprops/action-gh-release` creates the GitHub Release and uploads all six archives. The current version is tagged **`v0.2.0`** (Cargo SemVer `0.2.0`); the first public beta was `v0.1beta` (`0.1.0-beta`).
+3. After all builds succeed, `softprops/action-gh-release` creates the GitHub Release and uploads all six archives. The current version is tagged **`v0.3.0`** (Cargo SemVer `0.3.0`); earlier versions are `v0.2.0` and the first public beta `v0.1beta` (`0.1.0-beta`).
 4. You can also trigger it from Actions → Release → Run workflow. Release page: <https://github.com/Gumingjie0312/EnginePK/releases>.
 
 ## Boundaries and licenses
