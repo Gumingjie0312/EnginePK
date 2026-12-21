@@ -2073,7 +2073,7 @@ pub fn run_match_with_resume<V: Variant>(
             } else {
                 config.base_dir.join(path)
             };
-            crate::opening::load_book(&resolved)?;
+            crate::opening::load_book(&resolved, &base_fen)?;
         }
     }
     let started = Instant::now();
@@ -2167,12 +2167,16 @@ pub fn run_match_with_resume<V: Variant>(
         let mut prepared: Vec<PreparedGame<V>> = Vec::new();
         let mut opening_labels: Vec<Option<String>> = Vec::new();
         let mut prepare_failed = false;
+        // 同一并行批次的所有对局共用批首盘号来抽取开局：开局库选中同一个
+        // 起始局面，随机开局使用同一随机种子生成完全相同的开局。
+        let batch_seed_game = pending_games[cursor].number;
         for game in &pending_games[cursor..batch_end] {
-            let (game_fen, opening_label) = match crate::opening::prepare_opening(
+            let (game_fen, opening_label) = match crate::opening::prepare_opening_with_seed_game(
                 &config.game.opening,
                 &config.base_dir,
                 &base_fen,
                 game.number,
+                batch_seed_game,
             ) {
                 Ok(value) => value,
                 Err(error) => {

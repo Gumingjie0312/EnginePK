@@ -709,17 +709,17 @@ impl GuiApp {
                                     )
                                     .desired_width(300.0)
                                     .hint_text(i18n::t(
-                                        "FEN / moves 行；相对配置目录",
-                                        "FEN / moves lines; relative to config dir",
+                                        "XQB / OBK / 文本 FEN·moves；相对配置目录",
+                                        "XQB / OBK / text FEN or moves; relative to config dir",
                                     )),
                                 )
                                 .on_hover_text(i18n::t(
-                                    "每行一个 FEN（可带 # 名称）或 moves h2e2 h9g7 ...",
-                                    "One FEN per line (optional # name), or moves h2e2 h9g7 ...",
+                                    "文本：每行一个 FEN（可带 # 名称）或 moves h2e2 h9g7 ...；XQB：标准 SQLite book 表（完整局面键）；OBK：bhobk 表（按 Zobrist 从起始局面遍历，仅支持未加密 vmove）",
+                                    "Text: one FEN per line (optional # name) or moves h2e2 h9g7 ...; XQB: standard SQLite book table (full position keys); OBK: bhobk table (traversed from the start position via Zobrist; unencrypted vmove only)",
                                 ));
                             });
                             if ui.small_button(i18n::t("选择…", "Choose…")).clicked() {
-                                if let Some(path) = super::super::platform::pick_record_file() {
+                                if let Some(path) = super::super::platform::pick_opening_book_file() {
                                     game.opening.book_path =
                                         Some(path.to_string_lossy().into_owned());
                                     changed = true;
@@ -767,8 +767,8 @@ impl GuiApp {
                 }
                 ui.label(
                     RichText::new(i18n::t(
-                        "按盘号确定性抽取，同种子与配置可复现，续赛一致；修改后下一场对战生效。",
-                        "Deterministic per game number, reproducible by seed/config and stable across resume; changes apply to the next match.",
+                        "顺序模式按盘号确定性抽取；并行批次内统一开局或统一随机种子（按批首盘号抽取），同配置可复现、续赛一致；修改后下一场对战生效。",
+                        "Sequential games are deterministic per game number; a parallel batch shares one opening or random seed (drawn from the batch's first game number). Reproducible by config and stable across resume; changes apply to the next match.",
                     ))
                     .size(10.5)
                     .color(p.muted),

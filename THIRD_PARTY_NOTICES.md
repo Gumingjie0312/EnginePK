@@ -36,7 +36,11 @@ SOFTWARE.
 
 ## Rust crates
 
-构建时使用的 crates 列表与版本由 `Cargo.lock` 固定，各 crate 遵循其自身 LICENSE（MIT/Apache-2.0/BSD 等）。主要直接依赖：`eframe`/`egui`（MIT OR Apache-2.0）、`clap`（MIT OR Apache-2.0）、`serde`/`serde_json`（MIT OR Apache-2.0）、`chrono`（MIT OR Apache-2.0）、`anyhow`（MIT OR Apache-2.0）、`rfd`（MIT，原生文件/文件夹对话框）、`ureq`（MIT OR Apache-2.0，纯 HTTP 客户端，用于请求中国象棋云库公开 API）、`png`（MIT OR Apache-2.0，仅用于把内嵌的品牌图标 PNG 解码为 RGBA）。各 crate 的完整许可证随其源码分发，未在此逐一复制。
+构建时使用的 crates 列表与版本由 `Cargo.lock` 固定，各 crate 遵循其自身 LICENSE（MIT/Apache-2.0/BSD 等）。主要直接依赖：`eframe`/`egui`（MIT OR Apache-2.0）、`clap`（MIT OR Apache-2.0）、`serde`/`serde_json`（MIT OR Apache-2.0）、`chrono`（MIT OR Apache-2.0）、`anyhow`（MIT OR Apache-2.0）、`rfd`（MIT，原生文件/文件夹对话框）、`ureq`（MIT OR Apache-2.0，纯 HTTP 客户端，用于请求中国象棋云库公开 API）、`png`（MIT OR Apache-2.0，仅用于把内嵌的品牌图标 PNG 解码为 RGBA）、`rusqlite` / `libsqlite3-sys`（MIT，bundled SQLite 公共领域，用于读取 XQB/OBK 开局库）。各 crate 的完整许可证随其源码分发，未在此逐一复制。
+
+## 开局库格式参考
+
+XQB 局面键的解码规则依据公开的 `fisherfan/xqbook`（<https://github.com/fisherfan/xqbook>）README 与参考实现；OBK `bhobk` 表的字段和兼容 Zobrist 表（`src/opening/obk_zobrist.rs`）参考公开的 `VinXiangQi` 项目 `OpenBookUtils.cs`（<https://github.com/qq_33953467/VinXiangQi>）以及公开的兵河/鹏飞开局库说明。本项目只读取用户自行提供的开局库文件，不内置或再分发任何开局库数据；XQB/OBK 为其各自作者/软件维护者的格式，本项目不声称得到其官方认可。
 
 ## 中国象棋云库
 

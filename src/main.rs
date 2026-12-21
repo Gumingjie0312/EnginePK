@@ -170,7 +170,7 @@ struct RunArgs {
     /// 开局模式：off / book / random（覆盖配置）
     #[arg(long, value_enum)]
     opening_mode: Option<OpeningModeArg>,
-    /// 开局库文本文件（FEN 行或 moves 行；隐含 --opening-mode book）
+    /// 开局库文件（文本 FEN/moves，或 XQB / OBK 数据库；隐含 --opening-mode book）
     #[arg(long, value_name = "FILE")]
     opening_book: Option<PathBuf>,
     /// 随机开局半回合数（1..=40；隐含 --opening-mode random）

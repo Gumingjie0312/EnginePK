@@ -810,6 +810,70 @@ fn decisive_and_draw_games_export_three_formats_to_result_folders() {
 }
 
 #[test]
+fn parallel_batch_shares_one_random_opening_and_next_batch_reseeds() {
+    let dir = temp_case("parallel-shared-opening");
+    let config = base_config(
+        &dir,
+        vec![
+            mock_engine("a", "甲", &["--delay-ms", "0"]),
+            mock_engine("b", "乙", &["--delay-ms", "0"]),
+        ],
+        &["a", "b"],
+        json!({
+            "total_games": 4,
+            "parallel_games": 2,
+            "move_time_sec": 10,
+            "max_plies": 8,
+            "record_formats": ["json"],
+            "opening": {"mode": "random", "random_plies": 4, "seed": 123456}
+        }),
+    );
+    let (ok, events, stderr) = run_case(&dir, &config, &[]);
+    assert!(ok, "parallel shared opening failed: {stderr}");
+    let mut starts = of_type(&events, "game_start");
+    starts.sort_by_key(|start| start["game"].as_u64().unwrap());
+    assert_eq!(starts.len(), 4);
+    assert_eq!(
+        starts[0]["initial_fen"], starts[1]["initial_fen"],
+        "同一并行批次的随机开局 FEN 必须一致"
+    );
+    assert_eq!(
+        starts[0]["opening"]
+            .as_str()
+            .unwrap()
+            .replace("（本批统一）", ""),
+        starts[1]["opening"]
+            .as_str()
+            .unwrap()
+            .replace("（本批统一）", "")
+    );
+    assert_eq!(starts[2]["initial_fen"], starts[3]["initial_fen"]);
+    assert_eq!(
+        starts[2]["opening"]
+            .as_str()
+            .unwrap()
+            .replace("（本批统一）", ""),
+        starts[3]["opening"]
+            .as_str()
+            .unwrap()
+            .replace("（本批统一）", "")
+    );
+    assert!(starts[0]["opening"].as_str().unwrap().contains("随机开局"));
+    assert!(
+        !starts[0]["opening"].as_str().unwrap().contains("本批统一"),
+        "批首盘保持原始标签"
+    );
+    assert!(
+        starts[1]["opening"].as_str().unwrap().contains("本批统一"),
+        "同批后续盘应标出与批首共用同一随机开局"
+    );
+    assert!(starts[3]["opening"].as_str().unwrap().contains("本批统一"));
+    let end = of_type(&events, "match_end")[0];
+    assert_eq!(end["finished_games"], 4);
+    assert_eq!(end["aborted"], false);
+}
+
+#[test]
 fn record_formats_folders_and_draw_toggle_are_user_configurable() {
     // 用户指定红胜文件夹 + 只选 PGN/JSON 两种格式。
     let dir = temp_case("custom-win");

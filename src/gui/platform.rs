@@ -38,6 +38,17 @@ pub fn pick_record_file() -> Option<PathBuf> {
         .pick_file()
 }
 
+pub fn pick_opening_book_file() -> Option<PathBuf> {
+    FileDialog::new()
+        .set_title("选择开局库文件")
+        .add_filter(
+            "开局库 (XQB / OBK / TXT)",
+            &["xqb", "obk", "txt", "fen", "book"],
+        )
+        .add_filter("所有文件", &["*"])
+        .pick_file()
+}
+
 pub fn pick_record_files() -> Option<Vec<PathBuf>> {
     FileDialog::new()
         .set_title("批量导入棋谱或局面文件（可多选）")
