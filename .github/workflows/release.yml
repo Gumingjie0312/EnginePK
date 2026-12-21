@@ -35,9 +35,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          # Cargo.toml is checked in with CRLF on some runners; strip CR so
+          # version-derived asset filenames remain valid on every OS.
+          version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | tr -d '\r' | head -n 1)"
           test -n "$version"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
           echo "EnginePK release version: $version"
 
   build:
