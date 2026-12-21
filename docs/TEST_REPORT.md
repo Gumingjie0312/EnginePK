@@ -234,10 +234,11 @@
 
 ### 8.1 自动化测试
 
-- `cargo test --all-targets`：**84 passed, 2 ignored**（忽略项仍为联网云库与联网 GitHub Releases 检查）。
+- `cargo test --all-targets`：**85 passed, 2 ignored**（忽略项仍为联网云库与联网 GitHub Releases 检查）。
 - 新增单元测试：`stats.rs`（Elo 0.75 ≈ +190.85、置信区间/LOS、全胜全负、SPRT 上下界与全和棋）、`opening.rs`（FEN/moves 解析、坏行报错、确定性随机、盘间变化、配置校验）、`engine::protocol`（UCI/UCCI 握手与 `go wtime/btime` vs `go time/opptime`）、`engine_log`（日志尾部与崩溃报告内容）。
 - 新增端到端测试（`tests/engine_flow.rs`）：`probe --protocol ucci` 探测并以 UCCI 红方 + UCI 黑方完成整盘；随机开局同种子两次运行一致且不同于标准开局、开局库报告标签；SPRT 在两引擎全胜场景提前结束并输出 `stats.sprt.decision=accept_h1`；JSON 棋谱含 `evaluations` 且 `RecordView` 可回读；引擎崩溃写出 `.log` 与 `_crash.txt` 诊断。
 - 续赛测试：`ResumeState.results` / `MatchSession.results` 持久化逐盘结果，续赛后逐对统计和 SPRT 与完整运行一致；旧存档缺少 `results` 时按空列表兼容。日志目录 `records/logs` 不干扰“未完成盘次不新增棋谱”的断言。
+- 日志开关测试：`GameConfig` 旧配置缺省 `engine_logs=true`；`engine_logs=false` 的崩溃场景不创建 `records/logs`（无 `.log` 或 `_crash.txt`），且不发出带路径的 `EngineDiagnostic`；CLI `--no-engine-logs` 同样关闭并正常完成对局。
 
 ### 8.2 功能验证
 

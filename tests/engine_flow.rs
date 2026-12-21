@@ -376,6 +376,59 @@ fn engine_crash_writes_log_and_crash_diagnostic() {
     assert!(logs.len() >= 2, "每方都应有一份引擎日志：{logs:?}");
 }
 
+#[test]
+fn engine_logs_switch_off_writes_no_logs_or_crash_reports() {
+    let dir = temp_case("no-engine-logs");
+    let (ok, events, stderr) = run_case(
+        &dir,
+        &base_config(
+            &dir,
+            vec![
+                mock_engine("red", "红方", &["--crash-at", "1", "--delay-ms", "0"]),
+                mock_engine("black", "黑方", &["--delay-ms", "0"]),
+            ],
+            &["red", "black"],
+            json!({
+                "initial_fen": MATE_IN_ONE_FEN,
+                "move_time_sec": 10,
+                "engine_logs": false,
+                "record_formats": ["json"]
+            }),
+        ),
+        &[],
+    );
+    assert!(ok, "{stderr}");
+    assert_eq!(of_type(&events, "game_end")[0]["reason"], "engine_error");
+    assert!(
+        !dir.join("records").join("logs").exists(),
+        "关闭引擎日志后不应创建 logs/ 目录（包括崩溃诊断）"
+    );
+    for diagnostic in of_type(&events, "engine_diagnostic") {
+        assert!(
+            diagnostic["log_path"].is_null() && diagnostic["crash_path"].is_null(),
+            "关闭日志后不应发出带日志/崩溃路径的诊断事件：{diagnostic}"
+        );
+    }
+    // CLI --no-engine-logs 也能覆盖配置并关闭记录。
+    let dir2 = temp_case("no-engine-logs-cli");
+    let config = base_config(
+        &dir2,
+        vec![
+            mock_engine("red", "红方", &["--delay-ms", "0"]),
+            mock_engine("black", "黑方", &["--delay-ms", "0"]),
+        ],
+        &["red", "black"],
+        json!({"initial_fen": MATE_IN_ONE_FEN, "move_time_sec": 10, "record_formats": ["json"]}),
+    );
+    let (ok, events, stderr) = run_case(&dir2, &config, &["--no-engine-logs"]);
+    assert!(ok, "{stderr}");
+    assert!(of_type(&events, "game_end")[0]["result"].is_string());
+    assert!(
+        !dir2.join("records").join("logs").exists(),
+        "--no-engine-logs 不应写日志目录"
+    );
+}
+
 const MATE_IN_ONE_FEN: &str = "4k4/1N1R1R3/9/9/9/9/4P4/9/9/4K4 w - - 0 1";
 const CHECK_LOOP_FEN: &str = "4k4/R8/9/9/9/9/9/9/9/5K3 w - - 0 1";
 const CHECK_RED_SCRIPT: &str = "a8a9,a9a8,a8a9,a9a8";

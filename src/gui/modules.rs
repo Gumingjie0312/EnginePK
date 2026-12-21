@@ -600,6 +600,17 @@ impl GuiApp {
                         "Swap sides whenever the same pair meets again (every game with two engines). When off, the first selected engine always plays Red.",
                     ))
                     .changed();
+                ui.add_space(12.0);
+                changed |= ui
+                    .checkbox(
+                        &mut game.engine_logs,
+                        i18n::t("记录引擎日志", "Record engine logs"),
+                    )
+                    .on_hover_text(i18n::t(
+                        "开启（默认）：每盘每个引擎的原始通信写入 输出目录/logs，异常时写 logs/crashes 崩溃诊断。关闭：新对局不产生任何引擎日志或诊断文件。",
+                        "On (default): raw per-engine communication goes to <output>/logs and failures write crash reports to logs/crashes. Off: new games create no engine logs or crash-report files.",
+                    ))
+                    .changed();
             });
         });
         ui.add_space(6.0);
@@ -3365,21 +3376,74 @@ impl GuiApp {
                     self.open_directory(&logs_dir);
                 }
             });
+            let locked = self.is_locked();
+            let mut enabled = self.config.game.engine_logs;
+            let toggle = ui
+                .add_enabled(
+                    !locked,
+                    egui::Checkbox::new(
+                        &mut enabled,
+                        i18n::t("记录引擎日志与崩溃诊断", "Record engine logs & crash reports"),
+                    ),
+                )
+                .on_hover_text(if locked {
+                    i18n::t(
+                        "对局进行中不可修改；停止或结束后再切换，下一场对新对局生效。",
+                        "Locked while a match is running; stop it, then switch for the next match.",
+                    )
+                } else {
+                    i18n::t(
+                        "开启（默认）：原始通信写入 输出目录/logs，异常时写 logs/crashes。关闭：新对局不产生引擎日志或崩溃诊断文件。",
+                        "On (default): raw communication is written to <output>/logs and failures to logs/crashes. Off: new games create no engine logs or crash reports.",
+                    )
+                });
+            if toggle.changed() {
+                self.config.game.engine_logs = enabled;
+                self.dirty = true;
+                self.set_notice(
+                    if enabled {
+                        i18n::t(
+                            "已开启引擎日志记录：下一场对局起写入 输出目录/logs。",
+                            "Engine log recording is on: the next match writes to <output>/logs.",
+                        )
+                    } else {
+                        i18n::t(
+                            "已关闭引擎日志记录：新对局不写入引擎日志，也不生成崩溃诊断文件。",
+                            "Engine log recording is off: new matches write no engine logs or crash reports.",
+                        )
+                    },
+                    false,
+                );
+            }
             ui.label(
-                RichText::new(i18n::t(
-                    "每盘每个引擎的原始通信日志保存在 输出目录/logs；超时、异常退出或非法着时在 logs/crashes 写入崩溃诊断。",
-                    "Raw per-engine communication logs are written to <output>/logs; timeouts, crashes or illegal moves also produce a crash report in logs/crashes.",
-                ))
+                RichText::new(if self.config.game.engine_logs {
+                    i18n::t(
+                        "每盘每个引擎的原始通信日志保存在 输出目录/logs；超时、异常退出或非法着时在 logs/crashes 写入崩溃诊断。",
+                        "Raw per-engine communication logs are written to <output>/logs; timeouts, crashes or illegal moves also produce a crash report in logs/crashes.",
+                    )
+                } else {
+                    i18n::t(
+                        "当前已关闭：新对局不会写入引擎原始日志，也不会生成崩溃诊断文件。开启后需开始新对局才生效。",
+                        "Currently off: new matches write no raw engine logs or crash-report files. Turn it on, then start a new match.",
+                    )
+                })
                 .size(10.8)
-                .color(p.muted),
+                .color(if self.config.game.engine_logs { p.muted } else { p.amber }),
             );
             if self.engine_diagnostics.is_empty() {
                 ui.add_space(3.0);
                 ui.label(
-                    RichText::new(i18n::t(
-                        "尚无日志。开始对战后会显示每个引擎的日志文件。",
-                        "No logs yet. Engine log files appear here once a match starts.",
-                    ))
+                    RichText::new(if self.config.game.engine_logs {
+                        i18n::t(
+                            "尚无日志。开始对战后会显示每个引擎的日志文件。",
+                            "No logs yet. Engine log files appear here once a match starts.",
+                        )
+                    } else {
+                        i18n::t(
+                            "引擎日志记录已关闭。开启开关并开始新对局后，这里会显示日志文件。",
+                            "Engine log recording is off. Turn it on and start a new match to see log files here.",
+                        )
+                    })
                     .size(11.0)
                     .color(p.muted),
                 );

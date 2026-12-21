@@ -35,7 +35,7 @@
 - **开局库与随机开局**：支持每行 FEN（可带 `#` 名称）或 `moves h2e2 h9g7 ...` 的文本开局库，以及随机走 N 个合法半回合的随机开局；按盘号确定性抽取，同种子可复现、续赛一致。CLI：`--opening-mode`、`--opening-book`、`--random-plies`、`--opening-seed`；示例见 `samples/sample_openings.txt`。
 - **UCCI 协议支持**：探测（`enginepk probe --protocol ucci`）与对战同时支持 UCI 和 UCCI；UCCI 使用 `ucci/ucciok` 握手与 `go time/opptime/increment`，解析无 `cp` 关键字的整数评分，并关闭后台思考。添加引擎窗口可直接选择协议。
 - **评估曲线与复盘**：记录每步前台首选着的评估（统一为红方视角，含最佳着法与深度）并写入 JSON 棋谱的 `evaluations`；统计面板与棋谱预览窗口绘制评估曲线，悬停显示评分与最佳着法，并可一键跳到相邻评估波动最大的转折点。
-- **引擎日志与崩溃诊断**：每盘每个引擎的原始通信日志写到 `records/logs/`；超时、引擎异常退出或非法着判负时，在 `records/logs/crashes/` 写入包含原因、退出状态与最近输出的诊断报告；“引擎日志与诊断”模块可列出并直接打开日志、崩溃报告或目录。
+- **引擎日志与崩溃诊断**：每盘每个引擎的原始通信日志写到 `records/logs/`；超时、引擎异常退出或非法着判负时，在 `records/logs/crashes/` 写入包含原因、退出状态与最近输出的诊断报告；“引擎日志与诊断”模块可列出并直接打开日志、崩溃报告或目录。日志记录可在“对战”菜单或“引擎日志与诊断”模块的“记录引擎日志”开关关闭（默认开启；对局中不可切换），CLI 用 `--no-engine-logs` 关闭；关闭后新对局不会写入任何引擎日志，也不会生成崩溃诊断文件。
 - **七套简化棋规**：中规、亚规、**天天象棋规则**、世规、程序竞赛规、只禁长将、不判循环。
 - **棋谱归档**：每盘可同时导出 PGN / TXT / JSON；红胜、黑胜、和棋分别写入用户指定的三个文件夹（和棋默认保存，可关闭）。
 - **续下上次对局**：对局进度实时保存到 `config.json` 同目录的 `match_session.json`。关闭软件再打开会恢复上次的对局记录、着法、棋盘与比分；未下完的任务会在主区域顶部提示，点“继续上次对局”即可沿用原任务的引擎、棋规、局时与棋谱目录，从下一盘接着下完剩余盘次。
@@ -172,7 +172,7 @@ cargo fmt --all -- --check
 cargo build --release --bins
 ```
 
-- 自动化测试：**84 项通过、2 项忽略**（联网的云库测试与 GitHub Releases 检查）。包含 7 棋规、规则选项自动匹配、每局交换开关、配置默认/校验、三类棋谱、导入解析、云库换算、后台思考/暂停/异常判负、思考箭头校验、内嵌 PNG 图标解码、续赛（`--resume` 只下剩余盘次、累计成绩/积分榜/计时与先后手一致）、任务存档读写、TXT 中文着法回放、棋谱预览与历史棋谱扫描、版本解析/比较与检查更新；1.1.0 新增统计（Elo/置信区间/LOS/SPRT）、开局库与随机开局、UCCI 探测与整盘对战、评估曲线写入/回读、引擎崩溃日志诊断等测试。
+- 自动化测试：**85 项通过、2 项忽略**（联网的云库测试与 GitHub Releases 检查）。包含 7 棋规、规则选项自动匹配、每局交换开关、配置默认/校验、三类棋谱、导入解析、云库换算、后台思考/暂停/异常判负、思考箭头校验、内嵌 PNG 图标解码、续赛（`--resume` 只下剩余盘次、累计成绩/积分榜/计时与先后手一致）、任务存档读写、TXT 中文着法回放、棋谱预览与历史棋谱扫描、版本解析/比较与检查更新；1.1.0 新增统计（Elo/置信区间/LOS/SPRT）、开局库与随机开局、UCCI 探测与整盘对战、评估曲线写入/回读、引擎崩溃日志诊断，以及关闭日志后不产生日志/崩溃诊断文件、CLI `--no-engine-logs` 覆盖等测试。
 - Windows 发布版已实际运行验证：默认空引擎界面、单行设置栏、七规下拉与选择、添加包外引擎并自动选 `ChineseRule`/切到天天象棋自动选 `SkyRule`、无变暗可点击设置面板（含后台思考/主题/系统睡眠开关）、棋盘编号/河界、真实皮卡鱼一步杀（`--rule tian-tian`）与整盘（后台思考命中、超时判负、三格式归档）等。
 - Windows 为主机全量测试/窗口实跑；Linux `x86_64-unknown-linux-gnu`、macOS `x86_64-apple-darwin` 通过 `cargo check --bins`（未在目标系统启动窗口）。CI 配置：[`.github/workflows/ci.yml`](.github/workflows/ci.yml)。
 - Linux 构建需 `build-essential pkg-config libgl1-mesa-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libwayland-dev libfontconfig1-dev fonts-noto-cjk`（Ubuntu/Debian 示例）。macOS 用 Xcode Command Line Tools；Apple Silicon 请用 `aarch64-apple-darwin` 重建。

@@ -23,6 +23,10 @@ fn old_minimal_config_gets_new_record_and_ui_defaults() {
         "默认每局/每次再相遇交换红黑方"
     );
     assert!(!config.ui.prevent_sleep, "阻止设备睡眠为可选设置，默认关闭");
+    assert!(
+        config.game.engine_logs,
+        "引擎日志默认开启，可由开关或 --no-engine-logs 关闭"
+    );
     assert_eq!(config.game.record_dirs.red_win, "records/red_win");
     assert_eq!(config.game.record_dirs.black_win, "records/black_win");
     assert_eq!(config.game.record_dirs.draw, "records/draw");

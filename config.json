@@ -18,6 +18,7 @@
       "json"
     ],
     "record_draws": true,
+    "engine_logs": true,
     "record_dirs": {
       "red_win": "records/red_win",
       "black_win": "records/black_win",

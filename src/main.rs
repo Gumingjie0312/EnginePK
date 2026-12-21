@@ -148,6 +148,9 @@ struct RunArgs {
     /// 关闭按结果分子目录，所有棋谱直接写入输出文件夹
     #[arg(long)]
     flat_records: bool,
+    /// 不记录引擎原始通信日志，也不生成崩溃诊断文件（覆盖配置中的 engine_logs）
+    #[arg(long)]
+    no_engine_logs: bool,
     /// 续赛：读取上次保存的续赛状态 JSON，跳过已完成的盘次并接着下完剩余对局
     /// （窗口从任务存档生成该文件；一般无需手动填写）
     #[arg(long, value_name = "FILE")]
@@ -622,6 +625,9 @@ fn apply_run_overrides(config: &mut AppConfig, args: &RunArgs) -> Result<()> {
     }
     if args.no_draw_records {
         config.game.record_draws = false;
+    }
+    if args.no_engine_logs {
+        config.game.engine_logs = false;
     }
     if args.flat_records {
         config.game.record_dirs = RecordDirs::flat(&config.output_dir);

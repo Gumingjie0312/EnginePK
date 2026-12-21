@@ -768,13 +768,19 @@ impl<'a, V: Variant> GameSession<'a, V> {
         let mut proc = UciEngine::spawn(side, serial, &path, &profile.args, packet_tx.clone())
             .map_err(|detail| InitFailure::Failed { side, detail })?;
         proc.name = profile.name.clone();
-        let log = EngineLog::open(
-            &self.config.output_dir,
-            self.game.number,
-            side.as_str(),
-            &profile.id,
-        )
-        .ok();
+        // “记录引擎日志”开关只在日志创建处判断；关闭后本局所有日志/诊断写入
+        // 都自然短路（slot.log 为 None），也不会创建 logs/ 目录。
+        let log = if self.config.game.engine_logs {
+            EngineLog::open(
+                &self.config.output_dir,
+                self.game.number,
+                side.as_str(),
+                &profile.id,
+            )
+            .ok()
+        } else {
+            None
+        };
         self.engines[idx] = Some(EngineSlot {
             proc,
             info: EngineInfo::default(),

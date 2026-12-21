@@ -277,6 +277,10 @@ pub struct GameConfig {
     /// 是否也保存和棋棋谱。默认开启：和棋与胜负局一样按结果分类归档。
     #[serde(default = "default_true")]
     pub record_draws: bool,
+    /// 是否记录引擎原始通信日志与崩溃诊断。默认开启；关闭后新对局不会在
+    /// 输出目录的 `logs/` 下创建任何引擎日志或 `crashes/` 诊断文件。
+    #[serde(default = "default_true")]
+    pub engine_logs: bool,
     /// 三种结果各自的输出文件夹（相对路径以配置文件所在目录解析）。
     #[serde(default)]
     pub record_dirs: RecordDirs,
@@ -307,6 +311,7 @@ impl Default for GameConfig {
             max_plies: default_max_plies(),
             record_formats: default_record_formats(),
             record_draws: true,
+            engine_logs: true,
             record_dirs: RecordDirs::default(),
             initial_fen: None,
             opening: OpeningConfig::default(),
