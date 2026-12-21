@@ -112,6 +112,18 @@ struct RunArgs {
     /// 覆盖总盘数
     #[arg(long)]
     games: Option<u32>,
+    /// 启用联赛轮转编排：每对引擎相遇 legs 次，自动计算总场次
+    #[arg(long)]
+    league: bool,
+    /// 联赛名称（覆盖配置）
+    #[arg(long, value_name = "NAME")]
+    league_name: Option<String>,
+    /// 每对引擎交手次数 / 循环次数（1..=4）
+    #[arg(long, value_name = "N")]
+    league_legs: Option<u32>,
+    /// 同时进行的对局数（1..=8；按完整批次并行，战绩仍按赛程顺序累计）
+    #[arg(long, value_name = "N")]
+    parallel_games: Option<u32>,
     /// 覆盖循环棋规
     #[arg(long, value_enum)]
     rule: Option<RuleArg>,
@@ -676,6 +688,31 @@ fn apply_run_overrides(config: &mut AppConfig, args: &RunArgs) -> Result<()> {
     }
     if let Some(value) = args.confidence {
         config.game.confidence = value;
+    }
+    if let Some(name) = &args.league_name {
+        config.game.league.name = name.clone();
+    }
+    if let Some(legs) = args.league_legs {
+        config.game.league.legs = legs;
+    }
+    if args.league {
+        config.game.league.enabled = true;
+    }
+    if let Some(parallel) = args.parallel_games {
+        config.game.parallel_games = parallel;
+    }
+    if config.game.league.enabled
+        && (args.league || args.league_legs.is_some() || args.league_name.is_some())
+    {
+        config.game.league.validate().map_err(anyhow::Error::msg)?;
+        let count = config.selected.len();
+        if count >= 2 {
+            config.game.total_games = config
+                .game
+                .league
+                .total_games(count)
+                .map_err(anyhow::Error::msg)?;
+        }
     }
     Ok(())
 }

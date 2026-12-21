@@ -2,7 +2,9 @@
 
 use crate::engine::{EngineOption, OptionType};
 use crate::opening::OpeningConfig;
-use crate::schedule::{build_schedule, build_schedule_with_swap, ScheduledGame};
+use crate::schedule::{
+    build_league_schedule, build_schedule_with_swap, league_total_games, ScheduledGame,
+};
 use crate::stats::SprtConfig;
 use crate::variant::{RecordFormat, RuleSet};
 use serde::{Deserialize, Serialize};
@@ -56,6 +58,10 @@ fn default_record_formats() -> Vec<RecordFormat> {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_parallel_games() -> u32 {
+    1
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -253,6 +259,45 @@ pub fn sync_rule_options(config: &mut AppConfig) -> Vec<RuleOptionSync> {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
+pub struct LeagueConfig {
+    /// 是否采用联赛轮转编排（关闭时使用原有的自定义总盘数循环赛）。
+    pub enabled: bool,
+    pub name: String,
+    /// 每对引擎交手的循环次数（1=单循环，2=双循环……，1..=4）。
+    pub legs: u32,
+}
+
+impl Default for LeagueConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            name: "EnginePK 联赛".into(),
+            legs: 1,
+        }
+    }
+}
+
+impl LeagueConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("联赛名称不能为空".into());
+        }
+        if self.name.chars().count() > 60 {
+            return Err("联赛名称不能超过 60 个字符".into());
+        }
+        if !(1..=4).contains(&self.legs) {
+            return Err("联赛循环次数必须在 1～4 之间".into());
+        }
+        Ok(())
+    }
+
+    pub fn total_games(&self, engine_count: usize) -> Result<u32, String> {
+        league_total_games(engine_count, self.legs)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct GameConfig {
     /// 总盘数（所有已选引擎合计，恰好打这么多盘）。
     pub total_games: u32,
@@ -295,6 +340,12 @@ pub struct GameConfig {
     pub sprt: SprtConfig,
     /// 统计置信水平（0.5..=0.999，默认 0.95 即 95% 置信区间）。
     pub confidence: f64,
+    /// 联赛编排（轮转轮次/名称）。关闭时总盘数沿用自定义循环。
+    #[serde(default)]
+    pub league: LeagueConfig,
+    /// 同时进行的对局批大小（1 = 顺序；2..=8 = 每批并行对弈，按赛程顺序统一记分）。
+    #[serde(default = "default_parallel_games")]
+    pub parallel_games: u32,
 }
 
 impl Default for GameConfig {
@@ -317,6 +368,8 @@ impl Default for GameConfig {
             opening: OpeningConfig::default(),
             sprt: SprtConfig::default(),
             confidence: 0.95,
+            league: LeagueConfig::default(),
+            parallel_games: default_parallel_games(),
         }
     }
 }
@@ -346,12 +399,13 @@ pub struct ModulePref {
     pub zone: ModuleZone,
 }
 
-pub const MODULE_IDS: [&str; 7] = [
+pub const MODULE_IDS: [&str; 8] = [
     "engines",
     "board",
     "thoughts",
     "history",
     "records",
+    "league",
     "stats",
     "diagnostics",
 ];
@@ -363,6 +417,7 @@ pub fn module_label_zh(id: &str) -> &'static str {
         "thoughts" => "思考过程",
         "history" => "对局记录",
         "records" => "棋谱导入与云库",
+        "league" => "引擎联赛",
         "stats" => "批量测试统计",
         "diagnostics" => "引擎日志与诊断",
         _ => "未知模块",
@@ -379,6 +434,7 @@ pub fn default_module_prefs() -> Vec<ModulePref> {
         pref("engines", ModuleZone::Left),
         pref("board", ModuleZone::Main),
         pref("thoughts", ModuleZone::Main),
+        pref("league", ModuleZone::Main),
         pref("stats", ModuleZone::Main),
         pref("diagnostics", ModuleZone::Left),
         pref("history", ModuleZone::Left),
@@ -490,11 +546,24 @@ impl ResolvedConfig {
     }
 
     pub fn schedule(&self) -> Result<Vec<ScheduledGame>, String> {
-        build_schedule_with_swap(
-            &self.selected,
-            self.game.total_games,
-            self.game.swap_colors_each_game,
-        )
+        if self.game.league.enabled {
+            self.game.league.validate()?;
+            let schedule = build_league_schedule(&self.selected, self.game.league.legs)?;
+            if self.game.total_games != schedule.len() as u32 {
+                return Err(format!(
+                    "联赛模式的总盘数应为 {} 场，当前配置为 {}；请在「引擎联赛」模块点击“应用联赛设置”或使用 CLI --league。",
+                    schedule.len(),
+                    self.game.total_games
+                ));
+            }
+            Ok(schedule)
+        } else {
+            build_schedule_with_swap(
+                &self.selected,
+                self.game.total_games,
+                self.game.swap_colors_each_game,
+            )
+        }
     }
 
     pub fn to_config(&self) -> AppConfig {
@@ -506,6 +575,15 @@ impl ResolvedConfig {
             black_win: self.record_dirs.black_win.to_string_lossy().into_owned(),
             draw: self.record_dirs.draw.to_string_lossy().into_owned(),
         };
+        // GUI 把运行快照写到系统临时目录；快照里的相对开局库路径必须先按
+        // 用户配置目录解析为绝对路径，否则 CLI 会在临时目录里找不到开局库。
+        if let Some(raw) = game.opening.book_path.clone() {
+            let path = Path::new(raw.trim());
+            if !raw.trim().is_empty() && !path.is_absolute() {
+                game.opening.book_path =
+                    Some(self.base_dir.join(path).to_string_lossy().into_owned());
+            }
+        }
         AppConfig {
             variant: self.variant.clone(),
             engines: self.engines.clone(),
@@ -572,6 +650,30 @@ impl ResolvedConfig {
 }
 
 impl AppConfig {
+    /// 按当前配置生成对局编排：联赛模式使用真正的轮转赛程，否则沿用自定义循环。
+    pub fn schedule(&self) -> Result<Vec<ScheduledGame>, String> {
+        if self.game.league.enabled {
+            self.game.league.validate()?;
+            let schedule = build_league_schedule(&self.selected, self.game.league.legs)?;
+            let expected = schedule.len() as u32;
+            if self.game.total_games != expected {
+                return Err(format!(
+                    "联赛模式的总盘数应为 {expected} 场（{} 个引擎，{} 个循环），当前配置为 {}；请在「引擎联赛」模块点击“应用联赛设置”或使用 CLI --league。",
+                    self.selected.len(),
+                    self.game.league.legs,
+                    self.game.total_games
+                ));
+            }
+            Ok(schedule)
+        } else {
+            build_schedule_with_swap(
+                &self.selected,
+                self.game.total_games,
+                self.game.swap_colors_each_game,
+            )
+        }
+    }
+
     /// 输出目录（`output_dir` 未规范化时以配置目录为基准）。
     pub fn resolved_output_dir(&self, base_dir: &Path) -> PathBuf {
         let out = Path::new(&self.output_dir);
@@ -702,6 +804,9 @@ impl AppConfig {
         if !(0.5..=0.999).contains(&game.confidence) || !game.confidence.is_finite() {
             return Err("统计置信水平必须在 0.5 到 0.999 之间".into());
         }
+        if !(1..=8).contains(&game.parallel_games) {
+            return Err("并行对局数必须在 1 到 8 之间".into());
+        }
         if game.sprt.enabled && self.selected.len() != 2 {
             return Err("SPRT 提前停止仅在恰好两个已选引擎时可用".into());
         }
@@ -787,8 +892,9 @@ impl AppConfig {
                 return Err(format!("已选引擎 '{id}' 不存在于引擎列表"));
             }
         }
-        // 也复用总盘数/配对校验。
-        build_schedule(&self.selected, game.total_games)?;
+        // 也复用总盘数/配对校验（联赛模式会同时验证总盘数与轮转赛程一致）。
+        game.league.validate()?;
+        self.schedule()?;
         Ok(())
     }
 

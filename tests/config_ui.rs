@@ -1,6 +1,7 @@
 use enginepk::config::{
     default_module_prefs, sync_rule_options, AppConfig, ModuleZone, MODULE_IDS,
 };
+use enginepk::opening::{OpeningConfig, OpeningMode};
 use enginepk::variant::{RecordFormat, RuleSet};
 use serde_json::json;
 use std::path::Path;
@@ -27,6 +28,7 @@ fn old_minimal_config_gets_new_record_and_ui_defaults() {
         config.game.engine_logs,
         "引擎日志默认开启，可由开关或 --no-engine-logs 关闭"
     );
+    assert_eq!(config.game.parallel_games, 1, "并行对局默认关闭（顺序）");
     assert_eq!(config.game.record_dirs.red_win, "records/red_win");
     assert_eq!(config.game.record_dirs.black_win, "records/black_win");
     assert_eq!(config.game.record_dirs.draw, "records/draw");
@@ -38,8 +40,8 @@ fn old_minimal_config_gets_new_record_and_ui_defaults() {
     assert_eq!(config.ui.modules.len(), MODULE_IDS.len());
     assert_eq!(
         config.ui.modules.len(),
-        7,
-        "新增统计与诊断模块；引擎管理与参数已合并，历史/云库默认在左侧"
+        8,
+        "新增引擎联赛模块；统计与诊断、历史/云库与联赛均保留默认位置"
     );
 }
 
@@ -92,6 +94,99 @@ fn record_directories_resolve_relative_to_the_config_directory() {
         vec![RecordFormat::Pgn, RecordFormat::Json]
     );
     assert!(!resolved.game.record_draws);
+}
+
+#[test]
+fn gui_run_snapshot_keeps_opening_mode_and_absolutizes_book_path() {
+    let exe = std::env::current_exe()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let engine = |id: &str| {
+        json!({
+            "id": id,
+            "name": id,
+            "path": exe,
+            "threads": 1,
+            "hash_mb": 16
+        })
+    };
+    let mut config: AppConfig = serde_json::from_value(json!({
+        "engines": [engine("a"), engine("b")],
+        "selected": ["a", "b"],
+    }))
+    .unwrap();
+    config.game.opening = OpeningConfig {
+        mode: OpeningMode::Book,
+        book_path: Some("samples/book.txt".into()),
+        random_plies: 6,
+        seed: 987654321,
+    };
+    let base = Path::new("D:/example/enginepk");
+    let snapshot = config.resolve(base).unwrap().to_config();
+    // GUI 把快照写入临时目录；相对路径必须已按配置目录解析成绝对路径。
+    let path = snapshot.game.opening.book_path.unwrap();
+    assert!(Path::new(&path).is_absolute(), "{path}");
+    assert!(
+        path.replace('\\', "/").ends_with("samples/book.txt"),
+        "{path}"
+    );
+    assert_eq!(snapshot.game.opening.mode, OpeningMode::Book);
+
+    config.game.opening.mode = OpeningMode::Random;
+    let snapshot = config.resolve(base).unwrap().to_config();
+    assert_eq!(snapshot.game.opening.mode, OpeningMode::Random);
+    assert_eq!(snapshot.game.opening.random_plies, 6);
+    assert_eq!(snapshot.game.opening.seed, 987654321);
+}
+
+#[test]
+fn league_mode_requires_round_robin_total_and_generates_grouped_rounds() {
+    let engine = |id: &str| {
+        json!({
+            "id": id,
+            "name": id,
+            "path": "unused",
+            "threads": 1,
+            "hash_mb": 16
+        })
+    };
+    let mut config: AppConfig = serde_json::from_value(json!({
+        "engines": [engine("a"), engine("b"), engine("c"), engine("d")],
+        "selected": ["a", "b", "c", "d"],
+        "game": {
+            "total_games": 12,
+            "league": {"enabled": true, "name": "春季联赛", "legs": 2}
+        }
+    }))
+    .unwrap();
+    config.validate_structure().unwrap();
+    let schedule = config.schedule().unwrap();
+    assert_eq!(schedule.len(), 12);
+    assert_eq!(schedule.iter().map(|g| g.number).max(), Some(12));
+    assert_eq!(schedule.iter().map(|g| g.round).max(), Some(6));
+    assert_eq!(config.game.league.total_games(4).unwrap(), 12);
+    for round in 1..=6 {
+        let games: Vec<_> = schedule.iter().filter(|g| g.round == round).collect();
+        assert_eq!(games.len(), 2);
+        let mut players = std::collections::BTreeSet::new();
+        for game in games {
+            assert!(players.insert(game.red_id.clone()));
+            assert!(players.insert(game.black_id.clone()));
+        }
+        assert_eq!(players.len(), 4, "每轮四位棋手各下一盘");
+    }
+    // 改变循环次数但未重新应用时给出明确错误，避免悄悄跑成错误场次。
+    config.game.total_games = 11;
+    assert!(config.validate_structure().is_err());
+    config.game.total_games = 12;
+    config.game.league.name.clear();
+    assert!(config.validate_structure().is_err());
+    config.game.league.name = "春季联赛".into();
+    config.game.parallel_games = 1;
+    config.validate_structure().unwrap();
+    config.game.parallel_games = 9;
+    assert!(config.validate_structure().is_err(), "并行盘数上限为 8");
 }
 
 #[test]

@@ -403,6 +403,9 @@ struct GameSession<'a, V: Variant> {
     diagnostics: Vec<MatchEvent>,
     /// 已发送给诊断/日志事件的槽位，避免重复输出。
     diagnostic_sent: [bool; 2],
+    /// 本盘状态事件中报告的“已完成盘数”：并行批次内统一使用批次开始前的值，
+    /// 直到协调器按赛程顺序提交成绩并发送 Progress。
+    status_finished_games: u32,
 }
 
 fn find_option<'a>(options: &'a [EngineOption], name: &str) -> Option<&'a EngineOption> {
@@ -440,6 +443,7 @@ impl<'a, V: Variant> GameSession<'a, V> {
         initial_position: V::Position,
         initial_fen: String,
         serials: [u64; 2],
+        status_finished_games: u32,
     ) -> Self {
         let clocks = [config.game.game_time_ms(), config.game.game_time_ms()];
         Self {
@@ -466,6 +470,7 @@ impl<'a, V: Variant> GameSession<'a, V> {
             evaluations: BTreeMap::new(),
             diagnostics: Vec::new(),
             diagnostic_sent: [false; 2],
+            status_finished_games,
         }
     }
 
@@ -492,7 +497,7 @@ impl<'a, V: Variant> GameSession<'a, V> {
         self.emit(MatchEvent::Status {
             state,
             game: Some(self.game.number),
-            finished_games: self.game.number.saturating_sub(1),
+            finished_games: self.status_finished_games,
             total_games: self.config.game.total_games,
             message: message.into(),
         });
@@ -1776,6 +1781,7 @@ fn play_one_game<V: Variant>(
     control_rx: &Receiver<Control>,
     initial_position: V::Position,
     initial_fen: String,
+    finished_before: u32,
 ) -> GameOutcome {
     let Some(red_profile) = config.engine(&game.red_id).cloned() else {
         return GameOutcome {
@@ -1805,6 +1811,7 @@ fn play_one_game<V: Variant>(
         initial_position,
         initial_fen,
         serials,
+        finished_before,
     );
     if let Err(failure) = session.initialize_engines(&packet_tx) {
         drop(packet_tx);
@@ -1822,6 +1829,110 @@ fn play_one_game<V: Variant>(
     let outcome = session.play();
     session.shutdown_engines();
     outcome
+}
+
+/// 一批已经准备好开局局面的比赛。批次内按顺序保留槽位，供并发执行后按
+/// 赛程顺序提交成绩。
+struct PreparedGame<V: Variant> {
+    game: ScheduledGame,
+    position: V::Position,
+    game_fen: String,
+}
+
+/// 执行一个批次：单盘时走原有顺序路径；多盘时每盘独立线程、独立引擎进程
+/// 与独立控制通道，协调器把 Pause/Resume/Stop 广播给所有仍在运行的对局。
+/// 返回值的下标与 `batch` 一一对应，调用方只按该顺序记分，避免完成顺序造成错乱。
+fn play_game_batch<V: Variant>(
+    variant: &V,
+    config: &ResolvedConfig,
+    batch: &[PreparedGame<V>],
+    event_tx: &Sender<MatchEvent>,
+    control_rx: &Receiver<Control>,
+    finished_before: u32,
+) -> Vec<GameOutcome> {
+    if batch.len() <= 1 {
+        return batch
+            .iter()
+            .map(|item| {
+                play_one_game(
+                    variant,
+                    config,
+                    &item.game,
+                    event_tx,
+                    control_rx,
+                    item.position.clone(),
+                    item.game_fen.clone(),
+                    finished_before,
+                )
+            })
+            .collect();
+    }
+    let (result_tx, result_rx) = mpsc::channel::<(usize, GameOutcome)>();
+    let mut outcomes: Vec<Option<GameOutcome>> = (0..batch.len()).map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let mut controls: Vec<Option<Sender<Control>>> = Vec::with_capacity(batch.len());
+        for (index, item) in batch.iter().enumerate() {
+            let (control_tx, worker_control_rx) = mpsc::channel::<Control>();
+            controls.push(Some(control_tx));
+            let result_tx = result_tx.clone();
+            let worker_event_tx = event_tx.clone();
+            let game = item.game.clone();
+            let position = item.position.clone();
+            let game_fen = item.game_fen.clone();
+            scope.spawn(move || {
+                let outcome = play_one_game(
+                    variant,
+                    config,
+                    &game,
+                    &worker_event_tx,
+                    &worker_control_rx,
+                    position,
+                    game_fen,
+                    finished_before,
+                );
+                let _ = result_tx.send((index, outcome));
+            });
+        }
+        drop(result_tx);
+        let mut finished_slots = 0usize;
+        while finished_slots < batch.len() {
+            // 暂停/继续/停止广播给本批所有仍在运行的对局；各盘独立处理自己的
+            // 引擎状态，不会共用局面、走子或计时。
+            loop {
+                match control_rx.try_recv() {
+                    Ok(control) => {
+                        for sender in controls.iter().flatten() {
+                            let _ = sender.send(control);
+                        }
+                    }
+                    Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+                }
+            }
+            match result_rx.recv_timeout(Duration::from_millis(20)) {
+                Ok((index, outcome)) => {
+                    if let Some(slot) = outcomes.get_mut(index) {
+                        *slot = Some(outcome);
+                    }
+                    if let Some(sender) = controls.get_mut(index) {
+                        sender.take();
+                    }
+                    finished_slots += 1;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+    outcomes
+        .into_iter()
+        .map(|outcome| {
+            outcome.unwrap_or_else(|| GameOutcome {
+                result: None,
+                record_paths: Vec::new(),
+                aborted: true,
+            })
+        })
+        .collect()
 }
 
 fn emit_between_games_status(
@@ -2032,76 +2143,107 @@ pub fn run_match_with_resume<V: Variant>(
     let confidence = config.game.confidence;
     let sprt_config = config.game.sprt.clone();
 
-    for game in &schedule {
-        if game.number <= skip_games {
-            continue;
-        }
+    // 并行盘数：按完整批次同时运行（1 = 传统顺序单盘）。批次里每盘有独立
+    // 引擎进程、控制通道与序列号；协调器等整批结束后才按赛程顺序提交成绩。
+    let parallel_games = config.game.parallel_games.clamp(1, 8) as usize;
+    let pending_games: Vec<&ScheduledGame> = schedule
+        .iter()
+        .filter(|game| game.number > skip_games)
+        .collect();
+    let mut cursor = 0usize;
+    while cursor < pending_games.len() {
+        let batch_end = (cursor + parallel_games).min(pending_games.len());
         if gate_between_games(
             &event_tx,
             &control_rx,
-            game.number,
+            pending_games[cursor].number,
             finished_games,
             total_games,
         ) {
             aborted = true;
             break;
         }
-        let red = config.engine(&game.red_id).expect("schedule 已校验");
-        let black = config.engine(&game.black_id).expect("schedule 已校验");
-        let (game_fen, opening_label) = match crate::opening::prepare_opening(
-            &config.game.opening,
-            &config.base_dir,
-            &base_fen,
-            game.number,
-        ) {
-            Ok(value) => value,
-            Err(error) => {
-                aborted = true;
-                stop_reason = "opening";
-                let _ = event_tx.send(MatchEvent::Error {
-                    message: format!("无法准备第 {} 盘开局：{error}", game.number),
-                    fatal: true,
-                });
-                break;
-            }
-        };
-        let game_position = match variant.parse_fen(&game_fen) {
-            Ok(position) => position,
-            Err(error) => {
-                aborted = true;
-                stop_reason = "opening";
-                let _ = event_tx.send(MatchEvent::Error {
-                    message: format!("第 {} 盘开局局面无效：{error}", game.number),
-                    fatal: true,
-                });
-                break;
-            }
-        };
-        let _ = event_tx.send(MatchEvent::GameStart {
-            game: game.number,
-            total_games,
-            round: game.round,
-            red: red.brief(),
-            black: black.brief(),
-            rule: config.game.rule,
-            initial_fen: game_fen.clone(),
-            opening: opening_label,
-            time_control,
-        });
-        let outcome = play_one_game(
-            variant,
-            config,
-            game,
-            &event_tx,
-            &control_rx,
-            game_position,
-            game_fen,
-        );
-        if outcome.aborted {
-            aborted = true;
+        // 先为整批准备好开局与开局标签，任何一个失败都不会留下半启动的盘。
+        let mut prepared: Vec<PreparedGame<V>> = Vec::new();
+        let mut opening_labels: Vec<Option<String>> = Vec::new();
+        let mut prepare_failed = false;
+        for game in &pending_games[cursor..batch_end] {
+            let (game_fen, opening_label) = match crate::opening::prepare_opening(
+                &config.game.opening,
+                &config.base_dir,
+                &base_fen,
+                game.number,
+            ) {
+                Ok(value) => value,
+                Err(error) => {
+                    aborted = true;
+                    stop_reason = "opening";
+                    let _ = event_tx.send(MatchEvent::Error {
+                        message: format!("无法准备第 {} 盘开局：{error}", game.number),
+                        fatal: true,
+                    });
+                    prepare_failed = true;
+                    break;
+                }
+            };
+            let game_position = match variant.parse_fen(&game_fen) {
+                Ok(position) => position,
+                Err(error) => {
+                    aborted = true;
+                    stop_reason = "opening";
+                    let _ = event_tx.send(MatchEvent::Error {
+                        message: format!("第 {} 盘开局局面无效：{error}", game.number),
+                        fatal: true,
+                    });
+                    prepare_failed = true;
+                    break;
+                }
+            };
+            prepared.push(PreparedGame {
+                game: (*game).clone(),
+                position: game_position,
+                game_fen,
+            });
+            opening_labels.push(opening_label);
+        }
+        if prepare_failed || prepared.is_empty() {
             break;
         }
-        if let Some(result) = outcome.result {
+        for (item, opening_label) in prepared.iter().zip(opening_labels.into_iter()) {
+            let red = config.engine(&item.game.red_id).expect("schedule 已校验");
+            let black = config.engine(&item.game.black_id).expect("schedule 已校验");
+            let _ = event_tx.send(MatchEvent::GameStart {
+                game: item.game.number,
+                total_games,
+                round: item.game.round,
+                red: red.brief(),
+                black: black.brief(),
+                rule: config.game.rule,
+                initial_fen: item.game_fen.clone(),
+                opening: opening_label,
+                time_control,
+            });
+        }
+        let outcomes = play_game_batch(
+            variant,
+            config,
+            &prepared,
+            &event_tx,
+            &control_rx,
+            finished_games,
+        );
+        let mut sprt_decision = None;
+        let mut sprt_llr = None;
+        for (item, outcome) in prepared.iter().zip(outcomes.into_iter()) {
+            if outcome.aborted || outcome.result.is_none() {
+                aborted = true;
+                break;
+            }
+            let Some(result) = outcome.result else {
+                aborted = true;
+                break;
+            };
+            let game = &item.game;
             finished_games += 1;
             summary.decided += u32::from(result != GameResult::Draw);
             summary.draws += u32::from(result == GameResult::Draw);
@@ -2126,15 +2268,24 @@ pub fn run_match_with_resume<V: Variant>(
                 scoreboard: scorebook.rows.clone(),
                 stats: Some(stats.clone()),
             });
-            // SPRT：只对恰好两个引擎生效，达到上/下界时提前结束整场。
+            // SPRT 只对恰好两个引擎生效。并行批次在整批成绩按顺序提交后判定，
+            // 不做半批丢弃，避免棋盘上已经完赛的结果却不计入积分/续赛状态。
             if let Some(sprt) = stats.sprt.as_ref() {
                 if sprt.enabled && sprt.decision != crate::stats::SprtDecision::Continue {
-                    summary.sprt_decision = Some(sprt.decision);
-                    summary.sprt_llr = Some(sprt.llr);
-                    stop_reason = "sprt";
-                    break;
+                    sprt_decision = Some(sprt.decision);
+                    sprt_llr = Some(sprt.llr);
                 }
             }
+        }
+        if aborted {
+            break;
+        }
+        cursor = batch_end;
+        if let Some(decision) = sprt_decision {
+            summary.sprt_decision = Some(decision);
+            summary.sprt_llr = sprt_llr;
+            stop_reason = "sprt";
+            break;
         }
     }
 

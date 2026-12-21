@@ -164,6 +164,29 @@ impl EvaluationPoint {
         0.0
     }
 
+    /// 指定一方视角的绘图值：红方视角为 `plot_value`，黑方视角取相反数。
+    pub fn plot_value_for(&self, side: Color) -> f64 {
+        if side == Color::Red {
+            self.plot_value()
+        } else {
+            -self.plot_value()
+        }
+    }
+
+    /// 指定一方视角的人类可读评分（正数表示该方占优）。
+    pub fn display_for(&self, side: Color) -> String {
+        let sign = if side == Color::Red { 1 } else { -1 };
+        if let Some(mate) = self.mate {
+            let mate = mate * sign;
+            if mate > 0 {
+                return format!("{}胜（{} 步）", side.label_zh(), mate);
+            }
+            return format!("{}负（{} 步）", side.label_zh(), mate.abs());
+        }
+        let cp = self.cp.unwrap_or(0) * sign;
+        format!("{:+.2}", cp as f64 / 100.0)
+    }
+
     /// 人类可读的评估：`+1.25` / `-0.30` / `红胜(3步)` / `黑胜(5步)`。
     pub fn display(&self) -> String {
         if let Some(mate) = self.mate {

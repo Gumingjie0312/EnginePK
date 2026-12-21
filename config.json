@@ -19,6 +19,12 @@
     ],
     "record_draws": true,
     "engine_logs": true,
+    "league": {
+      "enabled": false,
+      "name": "EnginePK 联赛",
+      "legs": 1
+    },
+    "parallel_games": 1,
     "record_dirs": {
       "red_win": "records/red_win",
       "black_win": "records/black_win",
@@ -43,6 +49,11 @@
       },
       {
         "id": "thoughts",
+        "enabled": true,
+        "zone": "main"
+      },
+      {
+        "id": "league",
         "enabled": true,
         "zone": "main"
       },

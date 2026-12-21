@@ -1,6 +1,7 @@
 //! 端到端测试：通过真实 CLI 子进程启动内置 UCI 模拟引擎，覆盖调度、计时、
 //! Ponder、多种棋规终局、思考摘要、多格式棋谱分类归档与异常判负。
 
+use enginepk::config::AppConfig;
 use enginepk::record_view::RecordView;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -274,6 +275,88 @@ fn random_opening_and_book_are_reproducible_and_reported() {
 }
 
 #[test]
+fn gui_resolved_snapshot_runs_random_and_relative_book_openings() {
+    // GUI 把运行快照写到临时目录；这里模拟 AppConfig::resolve().to_config()
+    // 后把快照放到另一个目录运行 CLI，覆盖“随机开局不生效”与相对开局库失联。
+    for (tag, opening, expected_prefix) in [
+        (
+            "gui-random",
+            json!({"mode": "random", "random_plies": 4, "seed": 20261221}),
+            "随机开局",
+        ),
+        (
+            "gui-book",
+            json!({"mode": "book", "book_path": "book.txt"}),
+            "开局库",
+        ),
+    ] {
+        let base = temp_case(tag);
+        fs::write(
+            base.join("book.txt"),
+            "moves h2e2 h9g7 # 中炮对屏风马\nmoves b0c2 h9g7 | 起马局\n",
+        )
+        .unwrap();
+        let config_value = base_config(
+            &base,
+            vec![
+                mock_engine("r", "红方", &["--delay-ms", "0"]),
+                mock_engine("b", "黑方", &["--delay-ms", "0"]),
+            ],
+            &["r", "b"],
+            json!({"total_games": 2, "max_plies": 4, "opening": opening}),
+        );
+        let app: AppConfig = serde_json::from_value(config_value).unwrap();
+        let resolved = app.resolve(&base).unwrap();
+        let snapshot = resolved.to_config();
+        if let Some(path) = snapshot.game.opening.book_path.as_deref() {
+            assert!(
+                Path::new(path).is_absolute(),
+                "快照中的开局库路径必须已按配置目录解析：{path}"
+            );
+        }
+        // 模拟 GUI 的临时运行快照目录（与配置目录不同）。
+        let run_dir = temp_case(&format!("{tag}-run"));
+        let snapshot_path = run_dir.join("config.json");
+        fs::write(
+            &snapshot_path,
+            serde_json::to_string_pretty(&snapshot).unwrap(),
+        )
+        .unwrap();
+        let output = Command::new(cli_exe())
+            .arg("--config")
+            .arg(&snapshot_path)
+            .arg("run")
+            .arg("--events")
+            .arg("jsonl")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let events: Vec<Value> = stdout
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(
+            output.status.success(),
+            "{tag} failed: {}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+            stdout
+        );
+        let starts = of_type(&events, "game_start");
+        assert_eq!(starts.len(), 2, "{tag}: {stdout}");
+        for start in starts {
+            assert!(
+                start["opening"]
+                    .as_str()
+                    .unwrap_or("")
+                    .starts_with(expected_prefix),
+                "{tag}: 开局未生效 {start}"
+            );
+        }
+    }
+}
+
+#[test]
 fn sprt_stops_match_early_and_reports_statistics() {
     let dir = temp_case("sprt");
     let config = base_config(
@@ -427,6 +510,153 @@ fn engine_logs_switch_off_writes_no_logs_or_crash_reports() {
         !dir2.join("records").join("logs").exists(),
         "--no-engine-logs 不应写日志目录"
     );
+}
+
+#[test]
+fn parallel_batches_are_interleaved_but_committed_in_schedule_order() {
+    // 两引擎对战：--parallel-games 3，一批同时起三盘；结果仍按盘号 1,2,3,4,5 提交。
+    let dir = temp_case("parallel-two-engine");
+    let config = base_config(
+        &dir,
+        vec![
+            mock_engine("strong", "强方", &["--script", "d8e8", "--delay-ms", "25"]),
+            mock_engine("weak", "弱方", &["--delay-ms", "25"]),
+        ],
+        &["strong", "weak"],
+        json!({
+            "initial_fen": MATE_IN_ONE_FEN,
+            "total_games": 5,
+            "swap_colors_each_game": false,
+            "move_time_sec": 10,
+            "record_formats": ["json"],
+            "opening": {"mode": "off"}
+        }),
+    );
+    let (ok, events, stderr) = run_case(&dir, &config, &["--parallel-games", "3"]);
+    assert!(ok, "parallel two-engine failed: {stderr}");
+    let starts = of_type(&events, "game_start");
+    let ends = of_type(&events, "game_end");
+    assert_eq!(starts.len(), 5);
+    assert_eq!(ends.len(), 5);
+    let first_end = events
+        .iter()
+        .position(|event| event["type"] == "game_end")
+        .unwrap();
+    let started_before_first_end = events[..first_end]
+        .iter()
+        .filter(|event| event["type"] == "game_start")
+        .count();
+    assert!(
+        started_before_first_end >= 3,
+        "parallel 3 应先在第一批启动至少三盘，而不是一盘结束后才开下一盘：{started_before_first_end}"
+    );
+    let mut started_games: Vec<u64> = starts
+        .iter()
+        .map(|start| start["game"].as_u64().unwrap())
+        .collect();
+    started_games.sort();
+    assert_eq!(started_games, vec![1, 2, 3, 4, 5]);
+    let mut ended_games: Vec<u64> = ends
+        .iter()
+        .map(|end| end["game"].as_u64().unwrap())
+        .collect();
+    ended_games.sort();
+    assert_eq!(ended_games, vec![1, 2, 3, 4, 5]);
+    // 每盘的红色 ID 始终为 strong（关闭交换），不能因并行而串到另一盘。
+    for start in &starts {
+        assert_eq!(start["red"]["id"], "strong", "{start}");
+        assert_eq!(start["black"]["id"], "weak", "{start}");
+    }
+    for end in &ends {
+        assert_eq!(end["result"], "red_win", "{end}");
+        assert_eq!(end["record_paths"].as_array().unwrap().len(), 1, "{end}");
+    }
+    let progress: Vec<u64> = of_type(&events, "progress")
+        .iter()
+        .map(|event| event["finished_games"].as_u64().unwrap())
+        .collect();
+    assert_eq!(
+        progress,
+        vec![1, 2, 3, 4, 5],
+        "并行批次也必须按赛程顺序提交 Progress，不能按完成先后跳号"
+    );
+    let end = of_type(&events, "match_end")[0];
+    assert_eq!(end["finished_games"], 5);
+    assert_eq!(end["aborted"], false);
+    assert_eq!(end["scoreboard"][0]["engine_id"], "strong");
+    assert_eq!(end["scoreboard"][0]["points"], 5.0);
+    assert_eq!(end["scoreboard"][0]["games"], 5);
+    let paths: BTreeSet<String> = ends
+        .iter()
+        .map(|end| end["record_paths"][0].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(paths.len(), 5, "并行对局的棋谱路径必须彼此独立");
+
+    // 三引擎单循环联赛：legs=1 => 3 轮 3 场；parallel_games=2 先同时下 2 盘。
+    let dir = temp_case("parallel-league");
+    let engines = ["a", "b", "c"]
+        .iter()
+        .map(|id| {
+            mock_engine(
+                id,
+                &format!("联赛{id}"),
+                &["--script", "d8e8", "--delay-ms", "30"],
+            )
+        })
+        .collect::<Vec<_>>();
+    let config = base_config(
+        &dir,
+        engines,
+        &["a", "b", "c"],
+        json!({
+            "initial_fen": MATE_IN_ONE_FEN,
+            "total_games": 3,
+            "move_time_sec": 10,
+            "record_formats": ["json"],
+            "parallel_games": 2,
+            "league": {"enabled": true, "name": "并行测试联赛", "legs": 1}
+        }),
+    );
+    let (ok, events, stderr) = run_case(&dir, &config, &[]);
+    assert!(ok, "parallel league failed: {stderr}");
+    let starts = of_type(&events, "game_start");
+    let ends = of_type(&events, "game_end");
+    assert_eq!(starts.len(), 3);
+    assert_eq!(ends.len(), 3);
+    let first_end = events
+        .iter()
+        .position(|event| event["type"] == "game_end")
+        .unwrap();
+    let started_before_first_end = events[..first_end]
+        .iter()
+        .filter(|event| event["type"] == "game_start")
+        .count();
+    assert!(
+        started_before_first_end >= 2,
+        "联赛 parallel 2 应先同时启动前两盘"
+    );
+    let progress: Vec<u64> = of_type(&events, "progress")
+        .iter()
+        .map(|event| event["finished_games"].as_u64().unwrap())
+        .collect();
+    assert_eq!(progress, vec![1, 2, 3]);
+    let match_end = of_type(&events, "match_end")[0];
+    assert_eq!(match_end["finished_games"], 3);
+    assert_eq!(match_end["aborted"], false);
+    assert_eq!(match_end["scoreboard"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        match_end["scoreboard"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["games"].as_u64().unwrap())
+            .sum::<u64>(),
+        6,
+        "三盘各记两个引擎，不能重复或丢盘"
+    );
+    let start = of_type(&events, "match_start")[0];
+    assert_eq!(start["schedule"].as_array().unwrap().len(), 3);
+    assert_eq!(start["total_games"], 3);
 }
 
 const MATE_IN_ONE_FEN: &str = "4k4/1N1R1R3/9/9/9/9/4P4/9/9/4K4 w - - 0 1";

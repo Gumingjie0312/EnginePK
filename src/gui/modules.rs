@@ -4,13 +4,30 @@ use super::super::platform::pick_record_folder;
 use super::*;
 use crate::i18n;
 
+/// 原生设置面板中的分组卡片：统一标题层级、内边距和描边，替代散落的标签+分隔线。
+fn settings_section(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
+    let p = theme::p();
+    egui::Frame::new()
+        .fill(p.panel_alt)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(title).size(11.0).strong().color(p.muted));
+            ui.add_space(4.0);
+            add(ui);
+        });
+    ui.add_space(6.0);
+}
+
 impl GuiApp {
     // ───────────────────────── 左上角菜单栏（设置统一入口） ─────────────────────────
 
     fn menu_button(text: &str, active: bool, width: f32) -> egui::Button<'static> {
         let p = theme::p();
         egui::Button::new(RichText::new(text.to_string()).size(12.5).color(if active {
-            p.jade
+            p.text
         } else {
             p.text_soft
         }))
@@ -19,13 +36,9 @@ impl GuiApp {
         } else {
             Color32::TRANSPARENT
         })
-        .stroke(if active {
-            Stroke::new(1.0_f32, p.jade_dim)
-        } else {
-            Stroke::NONE
-        })
-        .corner_radius(8.0)
-        .min_size(Vec2::new(width, 30.0))
+        .stroke(if active { Stroke::NONE } else { Stroke::NONE })
+        .corner_radius(4.0)
+        .min_size(Vec2::new(width, 28.0))
     }
 
     pub(super) fn menu_bar(&mut self, ui: &mut Ui) {
@@ -82,6 +95,16 @@ impl GuiApp {
             for kind in MenuKind::ALL {
                 let active = self.open_menu == Some(kind);
                 let resp = ui.add(Self::menu_button(kind.label(), active, 66.0));
+                if active {
+                    let y = resp.rect.bottom() - 2.0;
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(resp.rect.left() + 8.0, y),
+                            egui::pos2(resp.rect.right() - 8.0, y),
+                        ],
+                        Stroke::new(2.0_f32, p.jade),
+                    );
+                }
                 if resp.clicked() {
                     toggle = Some(kind);
                 }
@@ -94,8 +117,8 @@ impl GuiApp {
                             danger_button(i18n::t("停止", "Stop"), 68.0),
                         )
                         .on_hover_text(i18n::t(
-                            "停止整场对战；当前盘不保存，已完成棋谱保留",
-                            "Stop the match. The current game is not saved; finished records are kept.",
+                            "停止前会弹出确认框；确认后保存已完成盘次的成绩/棋谱与当前任务进度，下次可继续",
+                            "Stop asks for confirmation, then saves finished results/records plus the resumable task progress",
                         ))
                         .clicked()
                     {
@@ -136,7 +159,7 @@ impl GuiApp {
                 let (fg, bg) = phase.colors();
                 let status = egui::Frame::new()
                     .fill(bg)
-                    .corner_radius(15.0)
+                    .corner_radius(8.0)
                     .inner_margin(egui::Margin::symmetric(10, 5))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -222,16 +245,7 @@ impl GuiApp {
             }
         }
         if stop_clicked {
-            if self.send_control("stop") {
-                self.pause_requested_ui = false;
-                self.phase = Phase::Stopping;
-                for thought in &mut self.thoughts {
-                    thought.stop_thinking();
-                }
-                if let Some(run) = self.running.as_mut() {
-                    run.stop_sent_at = Some(Instant::now());
-                }
-            }
+            self.stop_confirm_open = true;
         }
         if start_clicked {
             self.open_menu = None;
@@ -239,90 +253,176 @@ impl GuiApp {
         }
     }
 
-    pub(super) fn draw_menu_popup(&mut self, ctx: &egui::Context) {
+    /// 顶部菜单对应的设置页，占满顶部栏以下的主区域；高度跟随窗口并整体
+    /// 可滚动，不再受浮层可用高度限制，也不会把下方选项截断。
+    pub(super) fn draw_settings_page(&mut self, ui: &mut Ui) {
         let Some(menu) = self.open_menu else {
             return;
         };
         let p = theme::p();
-        let width = match menu {
-            MenuKind::Engines => 380.0,
-            MenuKind::Match => 560.0,
-            MenuKind::Records => 640.0,
-            MenuKind::Board => 440.0,
-            MenuKind::Theme => 420.0,
-            MenuKind::Modules => 520.0,
-            MenuKind::System => 500.0,
-        };
         let mut close = false;
-        // 不使用遮罩层：界面保持原亮度，弹窗内控件直接接收点击；
-        // 顶部菜单在弹窗打开时仍可直接切换到另一个设置页。
-        let top_bar_height = 48.0_f32;
-        let mut popup_rect = None;
-        egui::Area::new(egui::Id::new("enginepk_settings_popup"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(egui::pos2(16.0, 54.0))
-            .show(ctx, |ui| {
-                let response = egui::Frame::new()
-                    .fill(p.panel)
-                    .stroke(Stroke::new(1.0_f32, p.border_hi))
-                    .corner_radius(14.0)
-                    .inner_margin(egui::Margin::same(16))
-                    .show(ui, |ui| {
-                        ui.set_width(width);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(match menu {
-                                    MenuKind::Engines => i18n::t("引擎设置", "Engine settings"),
-                                    MenuKind::Match => i18n::t("对战设置", "Match settings"),
-                                    MenuKind::Records => i18n::t("棋谱设置", "Record settings"),
-                                    MenuKind::Board => i18n::t("棋盘设置", "Board settings"),
-                                    MenuKind::Theme => i18n::t("主题设置", "Theme settings"),
-                                    MenuKind::Modules => i18n::t("模块设置", "Module settings"),
-                                    MenuKind::System => i18n::t("系统设置", "System settings"),
-                                })
-                                .size(15.5)
-                                .strong()
-                                .color(p.text),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(i18n::t("收起", "Close"))
-                                                .size(11.5)
-                                                .color(p.muted),
-                                        )
-                                        .frame(false),
-                                    )
-                                    .clicked()
-                                {
-                                    close = true;
-                                }
-                            });
-                        });
-                        ui.separator();
-                        match menu {
-                            MenuKind::Engines => self.menu_engines(ui),
-                            MenuKind::Match => self.menu_match(ui),
-                            MenuKind::Records => self.menu_records(ui),
-                            MenuKind::Board => self.menu_board(ui),
-                            MenuKind::Theme => self.menu_theme(ui),
-                            MenuKind::Modules => self.menu_modules(ui),
-                            MenuKind::System => self.menu_system(ui),
-                        }
-                    });
-                popup_rect = Some(response.response.rect);
+        let frame = egui::Frame::new()
+            .fill(p.panel)
+            .stroke(Stroke::new(1.0_f32, p.border_hi))
+            .corner_radius(6.0)
+            .inner_margin(egui::Margin::symmetric(18, 14));
+        frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(match menu {
+                        MenuKind::Engines => i18n::t("引擎设置", "Engine settings"),
+                        MenuKind::Match => i18n::t("对战设置", "Match settings"),
+                        MenuKind::League => i18n::t("联赛编排", "League scheduling"),
+                        MenuKind::Records => i18n::t("棋谱设置", "Record settings"),
+                        MenuKind::Board => i18n::t("棋盘设置", "Board settings"),
+                        MenuKind::Theme => i18n::t("主题设置", "Theme settings"),
+                        MenuKind::Modules => i18n::t("模块设置", "Module settings"),
+                        MenuKind::System => i18n::t("系统设置", "System settings"),
+                    })
+                    .size(16.0)
+                    .strong()
+                    .color(p.text),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(i18n::t("收起设置", "Close settings"))
+                                    .size(11.5)
+                                    .color(p.muted),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                });
             });
-        if !close && ctx.input(|input| input.pointer.any_pressed()) {
-            if let Some(position) = ctx.input(|input| input.pointer.interact_pos()) {
-                let inside_popup = popup_rect.map_or(false, |rect| rect.contains(position));
-                if !inside_popup && position.y > top_bar_height {
-                    close = true;
-                }
-            }
-        }
+            ui.add_space(2.0);
+            ui.separator();
+            let scroll_max = (ui.available_height() - 10.0).max(160.0);
+            egui::ScrollArea::vertical()
+                .id_salt("enginepk_settings_scroll")
+                .max_height(scroll_max)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    match menu {
+                        MenuKind::Engines => self.menu_engines(ui),
+                        MenuKind::Match => self.menu_match(ui),
+                        MenuKind::League => self.menu_league(ui),
+                        MenuKind::Records => self.menu_records(ui),
+                        MenuKind::Board => self.menu_board(ui),
+                        MenuKind::Theme => self.menu_theme(ui),
+                        MenuKind::Modules => self.menu_modules(ui),
+                        MenuKind::System => self.menu_system(ui),
+                    }
+                });
+        });
         if close {
             self.open_menu = None;
+        }
+    }
+
+    /// 停止对战前的确认框：确认后保存可续赛的任务存档，再通知 CLI 停止。
+    pub(super) fn stop_confirm_window(&mut self, ctx: &egui::Context) {
+        if !self.stop_confirm_open {
+            return;
+        }
+        if self.running.is_none()
+            || !matches!(
+                self.phase,
+                Phase::Initializing | Phase::Running | Phase::Pausing | Phase::Paused
+            )
+        {
+            self.stop_confirm_open = false;
+            return;
+        }
+        let p = theme::p();
+        let mut cancel = false;
+        let mut confirm = false;
+        egui::Window::new(i18n::t("确认停止对战", "Confirm stop"))
+            .collapsible(false)
+            .resizable(false)
+            .title_bar(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(450.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.panel)
+                    .stroke(Stroke::new(1.0_f32, p.border_hi))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::same(16)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.label(
+                    RichText::new(i18n::t(
+                        "停止对战并保存进度？",
+                        "Stop the match and save progress?",
+                    ))
+                    .size(15.0)
+                    .strong()
+                    .color(p.text),
+                );
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(i18n::t(
+                            "已完成盘次的成绩、棋谱、积分榜与统计会保留；当前盘的局面和着法也会写入任务存档，下次打开软件可点“继续上次对局”。",
+                            "Finished results, records, standings and statistics are kept; the current board and moves are written to the resumable task file. After reopening, choose “Resume last match”.",
+                        ))
+                        .size(11.5)
+                        .color(p.text_soft),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(7.0);
+                egui::Frame::new()
+                    .fill(p.panel_alt)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(4.0)
+                    .inner_margin(egui::Margin::symmetric(9, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(i18n::t(
+                                "提示：尚未结束的这一盘不会作为完整棋谱归档；续赛时会从该盘的起始局面重新开始。",
+                                "Note: the unfinished game is not archived as a complete record; it restarts from that game's initial position on resume.",
+                            ))
+                            .size(10.8)
+                            .color(p.muted),
+                        );
+                });
+                ui.add_space(9.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(danger_button(
+                                i18n::t("停止并保存进度", "Stop & save progress"),
+                                158.0,
+                            ))
+                            .clicked()
+                        {
+                            confirm = true;
+                        }
+                        if ui
+                            .add(secondary_button(i18n::t("继续对战", "Keep playing"), 98.0))
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+        if cancel {
+            self.stop_confirm_open = false;
+        }
+        if confirm {
+            self.stop_confirm_open = false;
+            self.perform_stop();
         }
     }
 
@@ -510,116 +610,261 @@ impl GuiApp {
         let mut changed = false;
         let mut rule_changed = false;
         ui.add_enabled_ui(!locked, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 14.0;
-                field_label(ui, i18n::t("总盘数", "Games"), |ui| {
-                    changed |= ui
-                        .add(
-                            egui::DragValue::new(&mut game.total_games)
-                                .range(1..=100_000)
-                                .speed(1.0),
-                        )
-                        .on_hover_text(i18n::t(
-                            "所有已选引擎合计恰好进行这么多盘",
-                            "Play exactly this many games across all selected engines",
-                        ))
-                        .changed();
+            settings_section(ui, i18n::t("赛制", "Match format"), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    field_label(ui, i18n::t("总盘数", "Games"), |ui| {
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut game.total_games)
+                                    .range(1..=100_000)
+                                    .speed(1.0),
+                            )
+                            .on_hover_text(i18n::t(
+                                "所有已选引擎合计恰好进行这么多盘（启用联赛时由赛制自动计算）",
+                                "Play exactly this many games across all selected engines (computed automatically in league mode)",
+                            ))
+                            .changed();
+                    });
+                    field_label(ui, i18n::t("并行盘数", "Parallel games"), |ui| {
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut game.parallel_games)
+                                    .range(1..=8)
+                                    .speed(1.0),
+                            )
+                            .on_hover_text(i18n::t(
+                                "1 = 顺序对弈。2～8 = 每批同时进行这么多盘（同样适用于联赛和两引擎对战）；批次内全部结束后才按赛程顺序统一记分、显示进度。SPRT 在整批结束后判定。",
+                                "1 = sequential. 2–8 = run this many games simultaneously in each batch (for both leagues and two-engine matches). A batch is committed to the scoreboard in schedule order after every game finishes. SPRT is evaluated after the whole batch.",
+                            ))
+                            .changed();
+                    });
+                    field_label(ui, i18n::t("循环棋规", "Rule set"), |ui| {
+                        let previous = game.rule;
+                        egui::ComboBox::from_id_salt("menu_rule_combo")
+                            .selected_text(i18n::rule_label(game.rule))
+                            .width(168.0)
+                            .show_ui(ui, |ui| {
+                                for rule in RuleSet::all() {
+                                    ui.selectable_value(
+                                        &mut game.rule,
+                                        rule,
+                                        i18n::rule_label(rule),
+                                    )
+                                    .on_hover_text(i18n::rule_summary(rule));
+                                }
+                            });
+                        rule_changed |= previous != game.rule;
+                        changed |= previous != game.rule;
+                    });
                 });
-                field_label(ui, i18n::t("循环棋规", "Rule set"), |ui| {
-                    let previous = game.rule;
-                    egui::ComboBox::from_id_salt("menu_rule_combo")
-                        .selected_text(i18n::rule_label(game.rule))
-                        .width(168.0)
-                        .show_ui(ui, |ui| {
-                            for rule in RuleSet::all() {
-                                ui.selectable_value(
-                                    &mut game.rule,
-                                    rule,
-                                    i18n::rule_label(rule),
+            });
+
+            settings_section(ui, i18n::t("开局方式", "Opening"), |ui| {
+                let previous_mode = game.opening.mode;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(i18n::t("模式", "Mode"))
+                            .size(11.0)
+                            .color(p.muted),
+                    );
+                    for (mode, zh, en) in [
+                        (
+                            crate::opening::OpeningMode::Off,
+                            "关闭（初始局面）",
+                            "Off (initial position)",
+                        ),
+                        (
+                            crate::opening::OpeningMode::Book,
+                            "开局库",
+                            "Opening book",
+                        ),
+                        (
+                            crate::opening::OpeningMode::Random,
+                            "随机开局",
+                            "Random opening",
+                        ),
+                    ] {
+                        ui.selectable_value(&mut game.opening.mode, mode, i18n::t(zh, en));
+                    }
+                });
+                changed |= previous_mode != game.opening.mode;
+                match game.opening.mode {
+                    crate::opening::OpeningMode::Off => {
+                        ui.label(
+                            RichText::new(i18n::t(
+                                "每盘从自定义起始 FEN；未设置时从标准初始局面开始。",
+                                "Start every game from the custom FEN, or the standard position when unset.",
+                            ))
+                            .size(10.5)
+                            .color(p.muted),
+                        );
+                    }
+                    crate::opening::OpeningMode::Book => {
+                        ui.horizontal_wrapped(|ui| {
+                            field_label(ui, i18n::t("开局库文件", "Book file"), |ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(
+                                        game.opening.book_path.get_or_insert_with(String::new),
+                                    )
+                                    .desired_width(300.0)
+                                    .hint_text(i18n::t(
+                                        "FEN / moves 行；相对配置目录",
+                                        "FEN / moves lines; relative to config dir",
+                                    )),
                                 )
-                                .on_hover_text(i18n::rule_summary(rule));
+                                .on_hover_text(i18n::t(
+                                    "每行一个 FEN（可带 # 名称）或 moves h2e2 h9g7 ...",
+                                    "One FEN per line (optional # name), or moves h2e2 h9g7 ...",
+                                ));
+                            });
+                            if ui.small_button(i18n::t("选择…", "Choose…")).clicked() {
+                                if let Some(path) = super::super::platform::pick_record_file() {
+                                    game.opening.book_path =
+                                        Some(path.to_string_lossy().into_owned());
+                                    changed = true;
+                                }
                             }
                         });
-                    rule_changed |= previous != game.rule;
-                    changed |= previous != game.rule;
-                });
-                field_label(ui, i18n::t("局时（秒 / 方）", "Base time (s)"), |ui| {
-                    changed |= ui
-                        .add(
-                            egui::DragValue::new(&mut game.game_time_sec)
-                                .range(1..=86_400)
-                                .speed(5.0),
-                        )
-                        .on_hover_text(i18n::t("每方初始思考时间", "Initial clock per side"))
-                        .changed();
-                });
-                field_label(ui, i18n::t("每步加秒", "Increment (s)"), |ui| {
-                    changed |= ui
-                        .add(
-                            egui::DragValue::new(&mut game.increment_sec)
-                                .range(0..=3_600)
-                                .speed(1.0),
-                        )
-                        .on_hover_text(i18n::t(
-                            "每走完一步，给走子方加回的时间",
-                            "Seconds added to the mover's clock after each move",
-                        ))
-                        .changed();
-                });
-                field_label(ui, i18n::t("步时上限（秒）", "Move time (s)"), |ui| {
-                    changed |= ui
-                        .add(
-                            egui::DragValue::new(&mut game.move_time_sec)
-                                .range(0..=86_400)
-                                .speed(1.0),
-                        )
-                        .on_hover_text(i18n::t(
-                            "单步硬上限；0 表示不额外限制，只受局时约束",
-                            "Per-move hard limit; 0 = no extra limit, clock only",
-                        ))
-                        .changed();
+                        if game.opening.book_path.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                            ui.label(
+                                RichText::new(i18n::t(
+                                    "请选择或填写开局库文本文件，否则开始对战时会被校验拦下。",
+                                    "Choose or enter a book file; otherwise validation blocks the start.",
+                                ))
+                                .size(10.5)
+                                .color(p.amber),
+                            );
+                        }
+                    }
+                    crate::opening::OpeningMode::Random => {
+                        ui.horizontal_wrapped(|ui| {
+                            field_label(ui, i18n::t("随机半回合数", "Random plies"), |ui| {
+                                changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut game.opening.random_plies)
+                                            .range(1..=40)
+                                            .speed(1.0),
+                                    )
+                                    .changed();
+                            });
+                            field_label(ui, i18n::t("种子", "Seed"), |ui| {
+                                changed |= ui
+                                    .add(egui::DragValue::new(&mut game.opening.seed).speed(1.0))
+                                    .changed();
+                            });
+                        });
+                    }
+                }
+                if game.opening.mode == crate::opening::OpeningMode::Book {
+                    ui.horizontal_wrapped(|ui| {
+                        field_label(ui, i18n::t("种子", "Seed"), |ui| {
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut game.opening.seed).speed(1.0))
+                                .changed();
+                        });
+                    });
+                }
+                ui.label(
+                    RichText::new(i18n::t(
+                        "按盘号确定性抽取，同种子与配置可复现，续赛一致；修改后下一场对战生效。",
+                        "Deterministic per game number, reproducible by seed/config and stable across resume; changes apply to the next match.",
+                    ))
+                    .size(10.5)
+                    .color(p.muted),
+                );
+            });
+
+            settings_section(ui, i18n::t("时间控制", "Time control"), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    field_label(ui, i18n::t("局时（秒 / 方）", "Base time (s)"), |ui| {
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut game.game_time_sec)
+                                    .range(1..=86_400)
+                                    .speed(5.0),
+                            )
+                            .on_hover_text(i18n::t("每方初始思考时间", "Initial clock per side"))
+                            .changed();
+                    });
+                    field_label(ui, i18n::t("每步加秒", "Increment (s)"), |ui| {
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut game.increment_sec)
+                                    .range(0..=3_600)
+                                    .speed(1.0),
+                            )
+                            .on_hover_text(i18n::t(
+                                "每走完一步，给走子方加回的时间",
+                                "Seconds added to the mover's clock after each move",
+                            ))
+                            .changed();
+                    });
+                    field_label(ui, i18n::t("步时上限（秒）", "Move time (s)"), |ui| {
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut game.move_time_sec)
+                                    .range(0..=86_400)
+                                    .speed(1.0),
+                            )
+                            .on_hover_text(i18n::t(
+                                "单步硬上限；0 表示不额外限制，只受局时约束",
+                                "Per-move hard limit; 0 = no extra limit, clock only",
+                            ))
+                            .changed();
+                    });
                 });
             });
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                changed |= ui
-                    .checkbox(&mut game.ponder, i18n::t("后台思考", "Ponder"))
-                    .on_hover_text(i18n::t(
-                        "完整的 UCI 后台思考流程：预测对手应着、命中后继算、预测错误则停止重算",
-                        "Full UCI pondering: predict the reply, continue on ponderhit, stop and restart if wrong",
-                    ))
-                    .changed();
-                ui.add_space(12.0);
-                changed |= ui
-                    .checkbox(
-                        &mut game.swap_colors_each_game,
-                        i18n::t("每局交换红黑方", "Swap colors each game"),
-                    )
-                    .on_hover_text(i18n::t(
-                        "同一对引擎再次相遇时交换先后手（两引擎时即每局交换）。关闭后始终由选中顺序靠前者执红",
-                        "Swap sides whenever the same pair meets again (every game with two engines). When off, the first selected engine always plays Red.",
-                    ))
-                    .changed();
-                ui.add_space(12.0);
-                changed |= ui
-                    .checkbox(
-                        &mut game.engine_logs,
-                        i18n::t("记录引擎日志", "Record engine logs"),
-                    )
-                    .on_hover_text(i18n::t(
-                        "开启（默认）：每盘每个引擎的原始通信写入 输出目录/logs，异常时写 logs/crashes 崩溃诊断。关闭：新对局不产生任何引擎日志或诊断文件。",
-                        "On (default): raw per-engine communication goes to <output>/logs and failures write crash reports to logs/crashes. Off: new games create no engine logs or crash-report files.",
-                    ))
-                    .changed();
+
+            settings_section(ui, i18n::t("对局选项", "Game options"), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    changed |= ui
+                        .checkbox(&mut game.ponder, i18n::t("后台思考", "Ponder"))
+                        .on_hover_text(i18n::t(
+                            "完整的 UCI 后台思考流程：预测对手应着、命中后继算、预测错误则停止重算",
+                            "Full UCI pondering: predict the reply, continue on ponderhit, stop and restart if wrong",
+                        ))
+                        .changed();
+                    ui.add_space(12.0);
+                    changed |= ui
+                        .checkbox(
+                            &mut game.swap_colors_each_game,
+                            i18n::t("每局交换红黑方", "Swap colors each game"),
+                        )
+                        .on_hover_text(i18n::t(
+                            "同一对引擎再次相遇时交换先后手（两引擎时即每局交换）。关闭后始终由选中顺序靠前者执红",
+                            "Swap sides whenever the same pair meets again (every game with two engines). When off, the first selected engine always plays Red.",
+                        ))
+                        .changed();
+                    ui.add_space(12.0);
+                    changed |= ui
+                        .checkbox(
+                            &mut game.engine_logs,
+                            i18n::t("记录引擎日志", "Record engine logs"),
+                        )
+                        .on_hover_text(i18n::t(
+                            "开启（默认）：每盘每个引擎的原始通信写入 输出目录/logs，异常时写 logs/crashes 崩溃诊断。关闭：新对局不产生任何引擎日志或诊断文件。",
+                            "On (default): raw per-engine communication goes to <output>/logs and failures write crash reports to logs/crashes. Off: new games create no engine logs or crash-report files.",
+                        ))
+                        .changed();
+                });
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(2.0);
         egui::Frame::new()
             .fill(p.panel_alt)
-            .corner_radius(8.0)
-            .inner_margin(egui::Margin::same(10))
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(6.0)
+            .inner_margin(egui::Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(i18n::t("当前棋规说明", "Current rule summary"))
+                        .size(11.0)
+                        .strong()
+                        .color(p.muted),
+                );
                 ui.add(
                     egui::Label::new(
                         RichText::new(i18n::rule_summary(game.rule))
@@ -634,105 +879,10 @@ impl GuiApp {
                         "所有规则均为可程序化简化版本：共同处理将死/困毙、60 回合自然限着、无进攻子力和安全步数上限。实际裁决由本软件独立完成。",
                         "All rule sets are deterministic simplified versions covering mate/stalemate, the 60-move rule, no attacking material and a safety ply limit. EnginePK adjudicates independently of engine preferences.",
                     ))
-                    .size(10.8)
+                    .size(10.5)
                     .color(p.muted),
                 );
             });
-        ui.add_space(4.0);
-        ui.separator();
-        ui.add_space(3.0);
-        ui.label(
-            RichText::new(i18n::t(
-                "开局库 / 随机开局（按盘号确定性抽取，续赛可复现）",
-                "Opening book / random opening (deterministic per game number; resumable)",
-            ))
-            .size(11.5)
-            .strong()
-            .color(p.text_soft),
-        );
-        ui.add_enabled_ui(!locked, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let previous_mode = game.opening.mode;
-                egui::ComboBox::from_id_salt("menu_opening_mode")
-                    .selected_text(i18n::pick(
-                        previous_mode.label_zh().to_string(),
-                        match previous_mode {
-                            crate::opening::OpeningMode::Off => "Off (starting position)",
-                            crate::opening::OpeningMode::Book => "Opening book",
-                            crate::opening::OpeningMode::Random => "Random opening",
-                        }
-                        .to_string(),
-                    ))
-                    .width(190.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut game.opening.mode,
-                            crate::opening::OpeningMode::Off,
-                            i18n::t("关闭（使用初始局面）", "Off (starting position)"),
-                        );
-                        ui.selectable_value(
-                            &mut game.opening.mode,
-                            crate::opening::OpeningMode::Book,
-                            i18n::t("开局库（随机抽取 FEN）", "Opening book (random position)"),
-                        );
-                        ui.selectable_value(
-                            &mut game.opening.mode,
-                            crate::opening::OpeningMode::Random,
-                            i18n::t("随机开局（随机走 N 步）", "Random opening (N plies)"),
-                        );
-                    });
-                changed |= previous_mode != game.opening.mode;
-                match game.opening.mode {
-                    crate::opening::OpeningMode::Off => {}
-                    crate::opening::OpeningMode::Book => {
-                        let mut book = game.opening.book_path.clone().unwrap_or_default();
-                        ui.add(
-                            egui::TextEdit::singleline(&mut book)
-                                .desired_width(270.0)
-                                .hint_text(i18n::t(
-                                    "开局库文件（FEN / moves 行；相对配置目录）",
-                                    "Book file (FEN / moves lines; relative to config)",
-                                )),
-                        )
-                        .on_hover_text(i18n::t(
-                            "每行一个 FEN（可用 # 注释），或 moves h2e2 h9g7 ...",
-                            "One FEN per line (optional # name), or moves h2e2 h9g7 ...",
-                        ));
-                        if ui.small_button(i18n::t("选择…", "Choose…")).clicked() {
-                            if let Some(path) = super::super::platform::pick_record_file() {
-                                book = path.to_string_lossy().into_owned();
-                            }
-                        }
-                        changed |= game.opening.book_path.as_deref().unwrap_or("") != book;
-                        game.opening.book_path = (!book.trim().is_empty()).then_some(book);
-                    }
-                    crate::opening::OpeningMode::Random => {
-                        ui.label(
-                            RichText::new(i18n::t("随机半回合数", "Random plies"))
-                                .size(10.8)
-                                .color(p.muted),
-                        );
-                        changed |= ui
-                            .add(
-                                egui::DragValue::new(&mut game.opening.random_plies)
-                                    .range(1..=40)
-                                    .speed(1.0),
-                            )
-                            .changed();
-                    }
-                }
-                if game.opening.mode != crate::opening::OpeningMode::Off {
-                    ui.label(
-                        RichText::new(i18n::t("种子", "Seed"))
-                            .size(10.8)
-                            .color(p.muted),
-                    );
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut game.opening.seed).speed(1.0))
-                        .changed();
-                }
-            });
-        });
         if locked {
             ui.add_space(4.0);
             ui.label(
@@ -740,8 +890,8 @@ impl GuiApp {
                     "对局进行中，对战设置已锁定；可先停止或等待结束。",
                     "Match settings are locked while a match is running. Stop it or wait for it to finish.",
                 ))
-                    .size(11.0)
-                    .color(p.amber),
+                .size(11.0)
+                .color(p.amber),
             );
         }
         if changed {
@@ -768,6 +918,228 @@ impl GuiApp {
                     false,
                 );
             }
+        }
+    }
+
+    /// 顶部“联赛”设置选项卡：联赛编排立即生效（无需再点“应用”）。
+    fn menu_league(&mut self, ui: &mut Ui) {
+        let p = theme::p();
+        let locked = self.is_locked();
+        let mut league = self.config.game.league.clone();
+        let mut parallel = self.config.game.parallel_games;
+        let mut changed = false;
+        let mut start = false;
+        let count = self.config.selected.len();
+        let legs_label = |legs: u32| -> String {
+            match legs {
+                1 => i18n::t(
+                    "单循环（每对 1 盘）",
+                    "Single round robin (1 game per pair)",
+                )
+                .into(),
+                2 => i18n::t(
+                    "双循环（每对 2 盘）",
+                    "Double round robin (2 games per pair)",
+                )
+                .into(),
+                3 => i18n::t(
+                    "三循环（每对 3 盘）",
+                    "Triple round robin (3 games per pair)",
+                )
+                .into(),
+                4 => i18n::t(
+                    "四循环（每对 4 盘）",
+                    "Quadruple round robin (4 games per pair)",
+                )
+                .into(),
+                other => format!("{other} 次循环"),
+            }
+        };
+        ui.add_enabled_ui(!locked, |ui| {
+            settings_section(ui, i18n::t("赛事编排", "League scheduling"), |ui| {
+                changed |= ui
+                    .checkbox(
+                        &mut league.enabled,
+                        i18n::t(
+                            "启用联赛轮转编排（圆桌轮转）",
+                            "Enable round-robin league scheduling",
+                        ),
+                    )
+                    .on_hover_text(i18n::t(
+                        "点击后立即生效：选中的引擎按圆桌轮转分组，总盘数自动改为 循环次数 × 组合数；每位棋手每轮至多一盘。",
+                        "Applies immediately: selected engines are grouped by circle-method rounds; total games becomes legs × pairs, and each engine plays at most once per round.",
+                    ))
+                    .changed();
+                if league.enabled {
+                    ui.add_space(5.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        field_label(ui, i18n::t("联赛名称", "League name"), |ui| {
+                            changed |= ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut league.name)
+                                        .desired_width(180.0)
+                                        .hint_text(i18n::t("例如：春季联赛", "e.g. Spring League")),
+                                )
+                                .changed();
+                        });
+                        field_label(ui, i18n::t("赛制", "Format"), |ui| {
+                            let before = league.legs;
+                            egui::ComboBox::from_id_salt("top_menu_league_legs")
+                                .selected_text(legs_label(league.legs))
+                                .width(195.0)
+                                .show_ui(ui, |ui| {
+                                    for legs in 1..=4 {
+                                        ui.selectable_value(
+                                            &mut league.legs,
+                                            legs,
+                                            legs_label(legs),
+                                        );
+                                    }
+                                });
+                            changed |= before != league.legs;
+                        });
+                        field_label(ui, i18n::t("同时对局", "Parallel"), |ui| {
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut parallel)
+                                        .range(1..=8)
+                                        .speed(1.0),
+                                )
+                                .on_hover_text(i18n::t(
+                                    "每批同时进行 1～8 盘；批次内全部结束后按赛程顺序统一记分。",
+                                    "Run 1–8 games per batch; the batch is committed in schedule order.",
+                                ))
+                                .changed();
+                        });
+                    });
+                    if count >= 2 {
+                        let rounds = {
+                            let per_leg = if count % 2 == 0 {
+                                count as u32 - 1
+                            } else {
+                                count as u32
+                            };
+                            per_leg * league.legs
+                        };
+                        match league.validate().and_then(|_| league.total_games(count)) {
+                            Ok(expected) => {
+                                ui.add_space(3.0);
+                                ui.label(
+                                    RichText::new(i18n::pick(
+                                        format!(
+                                            "已启用：{count} 位棋手 · {rounds} 轮 · 共 {expected} 场 · 每批并行 {parallel} 盘（总盘数将自动设为 {expected}）"
+                                        ),
+                                        format!(
+                                            "Enabled: {count} players · {rounds} rounds · {expected} games · {parallel} per batch (total games set to {expected})"
+                                        ),
+                                    ))
+                                    .size(11.0)
+                                    .color(p.text_soft),
+                                );
+                                ui.add_space(6.0);
+                                if ui
+                                    .add_enabled(
+                                        !locked,
+                                        primary_button(
+                                            i18n::t("开始联赛", "Start league"),
+                                            118.0,
+                                        ),
+                                    )
+                                    .on_hover_text(i18n::t(
+                                        "按当前设置开始对战；顶部“开始对战”效果相同",
+                                        "Start with these settings (same as Start Match at the top)",
+                                    ))
+                                    .clicked()
+                                {
+                                    start = true;
+                                }
+                            }
+                            Err(error) => {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}：{error}",
+                                        i18n::t("无法启用联赛", "Cannot enable league")
+                                    ))
+                                    .size(11.0)
+                                    .color(p.amber),
+                                );
+                            }
+                        }
+                    } else {
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(i18n::t(
+                                "启用已记录，但还需要在左侧“引擎管理与参数”中勾选至少两个引擎才能开赛。",
+                                "Enabled, but select at least two engines under Engines & Parameters before starting.",
+                            ))
+                            .size(11.0)
+                            .color(p.amber),
+                        );
+                    }
+                } else {
+                    ui.label(
+                        RichText::new(i18n::t(
+                            "关闭时使用“对战”设置里的总盘数与自定义循环；勾选上方开关即立即切换为联赛轮转编排。",
+                            "When off, the custom total and schedule from Match settings are used. Tick the switch above to switch immediately to round-robin league scheduling.",
+                        ))
+                        .size(10.8)
+                        .color(p.muted),
+                    );
+                }
+            });
+            ui.label(
+                RichText::new(i18n::t(
+                    "启用后不需要再点“应用”：本设置立即写入配置。积分榜、对战关系图与分轮赛程仍在主区域的“引擎联赛”模块查看。",
+                    "No extra Apply step: enabling writes the configuration immediately. Standings, the match graph and fixtures remain in the main Engine League module.",
+                ))
+                .size(10.5)
+                .color(p.faint),
+            );
+        });
+        if locked {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(i18n::t(
+                    "对局进行中，联赛编排设置已锁定。",
+                    "League scheduling is locked while a match is running.",
+                ))
+                .size(11.0)
+                .color(p.amber),
+            );
+        }
+        if changed {
+            self.config.game.league = league.clone();
+            self.config.game.parallel_games = parallel;
+            if league.enabled {
+                if let Ok(expected) = league.total_games(count) {
+                    self.config.game.total_games = expected;
+                }
+            }
+            self.match_schedule.clear();
+            self.dirty = true;
+            if league.enabled && count < 2 {
+                self.set_notice("已启用联赛编排：请先勾选至少两个引擎，再开始联赛。", false);
+            } else if league.enabled {
+                self.set_notice(
+                    format!(
+                        "联赛编排已启用并生效：{} 位棋手，循环 {} 次，总盘数已自动设为 {}。",
+                        count, league.legs, self.config.game.total_games
+                    ),
+                    false,
+                );
+            } else {
+                self.set_notice("联赛编排已关闭：使用自定义总盘数循环赛。", false);
+            }
+        }
+        if start && league.enabled && count >= 2 && league.validate().is_ok() {
+            self.config.game.league = league;
+            self.config.game.parallel_games = parallel;
+            if let Ok(expected) = self.config.game.league.total_games(count) {
+                self.config.game.total_games = expected;
+            }
+            self.open_menu = None;
+            self.start_match();
         }
     }
 
@@ -940,7 +1312,7 @@ impl GuiApp {
                     if selected { 1.5_f32 } else { 1.0_f32 },
                     if selected { p.jade } else { p.border },
                 ))
-                .corner_radius(10.0)
+                .corner_radius(6.0)
                 .inner_margin(egui::Margin::symmetric(12, 9))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -959,29 +1331,26 @@ impl GuiApp {
                         ui.vertical(|ui| {
                             let (label, description) = match id {
                                 "ink" => (
-                                    i18n::t("墨玉", "Ink Jade"),
-                                    i18n::t("深墨绿底 · 玉色强调", "Dark ink green · jade accent"),
+                                    i18n::t("石墨", "Graphite"),
+                                    i18n::t(
+                                        "中性深灰 · 蓝灰强调",
+                                        "Neutral dark grey · slate-blue accent",
+                                    ),
                                 ),
                                 "midnight" => (
                                     i18n::t("夜蓝", "Midnight"),
                                     i18n::t(
-                                        "午夜蓝底 · 电光青强调",
-                                        "Midnight blue · electric cyan accent",
+                                        "冷灰蓝底 · 钢蓝强调",
+                                        "Cool blue-grey · steel-blue accent",
                                     ),
                                 ),
                                 "cinnabar" => (
-                                    i18n::t("朱砂", "Cinnabar"),
-                                    i18n::t(
-                                        "暖墨棕底 · 朱砂金强调",
-                                        "Warm brown · cinnabar gold accent",
-                                    ),
+                                    i18n::t("暖褐", "Warm Umber"),
+                                    i18n::t("暖灰底 · 铜色强调", "Warm grey · muted copper accent"),
                                 ),
                                 "paper" => (
-                                    i18n::t("宣纸", "Paper"),
-                                    i18n::t(
-                                        "浅宣纸底 · 墨绿强调",
-                                        "Light paper · ink-green accent",
-                                    ),
+                                    i18n::t("浅色", "Light"),
+                                    i18n::t("浅灰底 · 深蓝强调", "Light grey · deep-blue accent"),
                                 ),
                                 _ => (label, description),
                             };
@@ -1030,8 +1399,8 @@ impl GuiApp {
         });
         ui.label(
             RichText::new(i18n::t(
-                "颜色主题与密度即时生效并保存；主题包含配套的棋盘、文字、强调色与浅色宣纸配色。",
-                "Theme and density apply immediately and are saved. Each theme includes matching board, text and accent colors.",
+                "颜色主题与密度即时生效并保存；四套主题均为低饱和中性色，强调色只用于主要操作与状态。",
+                "Theme and density apply immediately and are saved. All four themes use low-saturation neutrals with accents reserved for primary actions and state.",
             ))
             .size(10.8)
             .color(p.muted),
@@ -1511,6 +1880,7 @@ impl GuiApp {
             "engines" => self.module_engines(ui),
             "board" => self.board_module(ui),
             "thoughts" => self.thoughts_module(ui),
+            "league" => self.league_module(ui),
             "stats" => self.stats_module(ui),
             "diagnostics" => self.diagnostics_module(ui),
             "history" => self.history_card(ui),
@@ -1543,7 +1913,7 @@ impl GuiApp {
             let mut index = 0;
             while index < self.config.engines.len() {
                 self.engine_card(ui, index);
-                ui.add_space(7.0);
+                ui.add_space(5.0);
                 index += 1;
             }
         }
@@ -1682,7 +2052,7 @@ impl GuiApp {
                 ui.add_space(4.0);
                 egui::Frame::new()
                     .fill(if error { p.red_dim } else { p.jade_dark })
-                    .corner_radius(8.0)
+                    .corner_radius(4.0)
                     .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -1756,7 +2126,7 @@ impl GuiApp {
         egui::Frame::new()
             .fill(p.amber_dim)
             .stroke(Stroke::new(1.0_f32, p.amber))
-            .corner_radius(10.0)
+            .corner_radius(6.0)
             .inner_margin(egui::Margin::symmetric(12, 9))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1865,6 +2235,9 @@ impl GuiApp {
     // ───────────────────────── 棋盘模块 ─────────────────────────
 
     fn board_module(&mut self, ui: &mut Ui) {
+        if let Some(game) = self.parallel_overview(ui) {
+            self.focus_parallel_game(game);
+        }
         let p = theme::p();
         let locked = self.is_locked();
         let mut action = BoardAction::None;
@@ -1890,7 +2263,7 @@ impl GuiApp {
                 };
                 egui::Frame::new()
                     .fill(badge_bg)
-                    .corner_radius(9.0)
+                    .corner_radius(5.0)
                     .inner_margin(egui::Margin::symmetric(8, 3))
                     .show(ui, |ui| {
                         ui.label(RichText::new(badge).size(10.5).color(badge_color));
@@ -1921,34 +2294,28 @@ impl GuiApp {
                         );
                     }
                 }
-                if let Some(arrow) = self.visible_thinking_arrow() {
-                    let thought = &self.thoughts[side.index()];
-                    let step = thought
-                        .arrow_label
-                        .as_deref()
-                        .filter(|label| !label.trim().is_empty())
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| arrow.uci());
-                    let detail = thought
-                        .arrow_depth
-                        .map(|depth| i18n::pick(format!(" · 深度 {depth}"), format!(" · depth {depth}")))
-                        .unwrap_or_default();
+                for item in self.displayed_arrows() {
+                    let (label, _) = self.arrow_badge(item.side, item.arrow, item.secondary);
+                    let color = if item.side == Color::Red {
+                        p.red_soft
+                    } else {
+                        p.jade
+                    };
                     egui::Frame::new()
-                        .fill(p.jade_dark)
-                        .corner_radius(9.0)
-                        .inner_margin(egui::Margin::symmetric(8, 3))
+                        .fill(p.panel_alt)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(4.0)
+                        .inner_margin(egui::Margin::symmetric(7, 2))
                         .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(i18n::pick(
-                                    format!("思考箭头：{step}{detail}"),
-                                    format!("Thinking arrow: {step}{detail}"),
-                                ))
-                                .size(10.5)
-                                .color(p.jade),
-                            )
-                            .on_hover_text(i18n::t(
-                                "箭头指向引擎前台搜索主变的首选着；后台思考时不会在真实棋盘上误画预测着法",
-                                "The arrow points to the engine's top foreground PV move; pondering predictions are not drawn on the real board",
+                            let row = ui.horizontal(|ui| {
+                                let (dot, _) =
+                                    ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                                ui.painter().circle_filled(dot.center(), 3.0, color);
+                                ui.label(RichText::new(label).size(10.2).color(p.text_soft));
+                            });
+                            row.response.on_hover_text(i18n::t(
+                                "实线：当前行棋方正在搜索的首选着；虚线：另一方的上一手首选（若在后台思考，则是其预测应着）。",
+                                "Solid: the side to move's current top PV move; dashed: the other engine's previous top move (or its predicted reply while pondering).",
                             ));
                         });
                 }
@@ -2719,6 +3086,7 @@ impl GuiApp {
                     None,
                     &[],
                     last_move,
+                    &[],
                     None,
                     false,
                     34.0,
@@ -2730,8 +3098,8 @@ impl GuiApp {
             if !view.evaluations.is_empty() {
                 ui.label(
                     RichText::new(i18n::t(
-                        "评估曲线（红方视角，正值为红优）· 悬停查看评估与最佳着法",
-                        "Evaluation curve (Red's view; positive = Red better) · hover for score and best move",
+                        "双视角局势图（红 / 黑各自视角，正值为该方占优）· 悬停查看双方评分与最佳着法",
+                        "Dual-perspective graph (Red and Black views; positive = that side is better) · hover for both scores and best move",
                     ))
                     .size(11.5)
                     .strong()
@@ -2930,25 +3298,55 @@ impl GuiApp {
                                             .color(p.faint),
                                     );
                                     let red_selected = step == index + 1;
-                                    if ui
-                                        .selectable_label(
-                                            red_selected,
-                                            RichText::new(&notations[index]).size(12.0),
-                                        )
-                                        .clicked()
+                                    let mut response = ui.selectable_label(
+                                        red_selected,
+                                        RichText::new(&notations[index]).size(12.0),
+                                    );
+                                    if let Some(fen) = view
+                                        .positions
+                                        .get(index + 1)
+                                        .map(XiangqiPosition::to_fen)
                                     {
+                                        let title = i18n::pick(
+                                            format!("第 {} 步 · {} 之后的局面", index + 1, notations[index]),
+                                            format!("Ply {} · after {}", index + 1, notations[index]),
+                                        );
+                                        response = response.on_hover_ui(|ui| {
+                                            Self::hover_position_preview(ui, &title, &fen);
+                                        });
+                                    }
+                                    if response.clicked() {
                                         preview.step = index + 1;
                                         preview.auto_play = false;
                                     }
                                     if index + 1 < total {
                                         let black_selected = step == index + 2;
-                                        if ui
-                                            .selectable_label(
-                                                black_selected,
-                                                RichText::new(&notations[index + 1]).size(12.0),
-                                            )
-                                            .clicked()
+                                        let mut response = ui.selectable_label(
+                                            black_selected,
+                                            RichText::new(&notations[index + 1]).size(12.0),
+                                        );
+                                        if let Some(fen) = view
+                                            .positions
+                                            .get(index + 2)
+                                            .map(XiangqiPosition::to_fen)
                                         {
+                                            let title = i18n::pick(
+                                                format!(
+                                                    "第 {} 步 · {} 之后的局面",
+                                                    index + 2,
+                                                    notations[index + 1]
+                                                ),
+                                                format!(
+                                                    "Ply {} · after {}",
+                                                    index + 2,
+                                                    notations[index + 1]
+                                                ),
+                                            );
+                                            response = response.on_hover_ui(|ui| {
+                                                Self::hover_position_preview(ui, &title, &fen);
+                                            });
+                                        }
+                                        if response.clicked() {
                                             preview.step = index + 2;
                                             preview.auto_play = false;
                                         }
@@ -3008,8 +3406,8 @@ impl GuiApp {
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(i18n::t(
-                        "当前盘评估曲线（红方视角）",
-                        "Current game evaluation (Red's view)",
+                        "当前盘双视角局势图（红方 / 黑方）",
+                        "Current game graph (Red / Black perspectives)",
                     ))
                     .size(11.5)
                     .strong()
@@ -3162,6 +3560,948 @@ impl GuiApp {
     }
 
     /// 批量统计设置：置信水平与 SPRT 参数（对局运行中不显示，避免中途改假设）。
+    /// 并行批次总览：每盘一行（盘号、红黑、最后一步、状态）；点击“查看”只切换
+    /// 聚焦盘，不复制或改写任何棋步。显示在主棋盘上方，方便同时观察多盘。
+    fn parallel_overview(&self, ui: &mut Ui) -> Option<u32> {
+        if self.config.game.parallel_games <= 1 || self.parallel_games.len() <= 1 {
+            return None;
+        }
+        let p = theme::p();
+        let mut focus = None;
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(i18n::t("并行对局", "Parallel games"))
+                        .size(13.0)
+                        .strong()
+                        .color(p.text),
+                );
+                ui.label(
+                    RichText::new(i18n::pick(
+                        format!(
+                            "本批 {} 盘 · 点击“查看”切换主棋盘 · 每批并行 {} 路",
+                            self.parallel_games.len(),
+                            self.config.game.parallel_games
+                        ),
+                        format!(
+                            "{} games in this batch · click View to switch the main board · {} parallel slots",
+                            self.parallel_games.len(),
+                            self.config.game.parallel_games
+                        ),
+                    ))
+                    .size(10.5)
+                    .color(p.muted),
+                );
+            });
+            for state in self.parallel_games.values() {
+                let is_focus = self.current_game == Some(state.game);
+                egui::Frame::new()
+                    .fill(if is_focus {
+                        p.card_selected
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .corner_radius(4.0)
+                    .inner_margin(egui::Margin::symmetric(6, 3))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("#{:02}", state.game))
+                                    .size(10.5)
+                                    .monospace()
+                                    .color(if is_focus { p.jade } else { p.faint }),
+                            );
+                            ui.label(
+                                RichText::new(i18n::pick(
+                                    format!("第 {} 轮", state.round),
+                                    format!("R{}", state.round),
+                                ))
+                                .size(10.0)
+                                .color(p.faint),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "{}  vs  {}",
+                                        state.red.name, state.black.name
+                                    ))
+                                    .size(11.0)
+                                    .color(p.text_soft),
+                                )
+                                .truncate(),
+                            );
+                            if let Some(last) = state.last_moves.last() {
+                                ui.label(
+                                    RichText::new(&last.notation)
+                                        .size(10.5)
+                                        .color(p.muted),
+                                );
+                            }
+                            let side_to_move = state.board_position.side_to_move();
+                            let (status, status_color) = if state.finished {
+                                (
+                                    state.result_label.clone(),
+                                    if state.result == Some(GameResult::RedWin) {
+                                        p.red_soft
+                                    } else if state.result == Some(GameResult::BlackWin) {
+                                        p.jade
+                                    } else {
+                                        p.text_soft
+                                    },
+                                )
+                            } else {
+                                (
+                                    i18n::pick(
+                                        format!("{}行棋", side_to_move.label_zh()),
+                                        format!(
+                                            "{} to move",
+                                            if side_to_move == Color::Red {
+                                                "Red"
+                                            } else {
+                                                "Black"
+                                            }
+                                        ),
+                                    ),
+                                    p.text_soft,
+                                )
+                            };
+                            ui.label(RichText::new(status).size(10.5).color(status_color));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if is_focus {
+                                    ui.label(
+                                        RichText::new(i18n::t("当前查看", "Viewing"))
+                                            .size(10.0)
+                                            .color(p.jade),
+                                    );
+                                } else if ui.small_button(i18n::t("查看", "View")).clicked() {
+                                    focus = Some(state.game);
+                                }
+                            });
+                        });
+                    });
+            }
+        });
+        focus
+    }
+
+    fn league_display_schedule(&self) -> Vec<ScheduledSummary> {
+        if let Ok(games) = self.config.schedule() {
+            return games
+                .into_iter()
+                .map(|game| ScheduledSummary {
+                    game: game.number,
+                    round: game.round,
+                    red: self
+                        .config
+                        .engines
+                        .iter()
+                        .find(|engine| engine.id == game.red_id)
+                        .map(|engine| engine.name.clone())
+                        .unwrap_or_else(|| game.red_id.clone()),
+                    black: self
+                        .config
+                        .engines
+                        .iter()
+                        .find(|engine| engine.id == game.black_id)
+                        .map(|engine| engine.name.clone())
+                        .unwrap_or_else(|| game.black_id.clone()),
+                })
+                .collect();
+        }
+        self.match_schedule.clone()
+    }
+
+    /// 引擎联赛关系图：候选引擎为节点、每场对局为一条边（同一对多循环用弧线错开）。
+    /// 边按已赛/进行中/待赛着色；悬停显示盘号与结果，点击返回盘号打开该盘。
+    fn league_relation_graph(
+        &self,
+        ui: &mut Ui,
+        schedule: &[ScheduledSummary],
+        results: &HashMap<u32, (GameResult, String)>,
+        live_games: &HashSet<u32>,
+        points_by_name: &HashMap<String, f64>,
+    ) -> Option<u32> {
+        let p = theme::p();
+        let mut names: Vec<String> = Vec::new();
+        for fixture in schedule {
+            for name in [&fixture.red, &fixture.black] {
+                if !names.contains(name) {
+                    names.push(name.clone());
+                }
+            }
+        }
+        if names.len() < 2 {
+            return None;
+        }
+        let index_of: HashMap<String, usize> = names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| (name.clone(), index))
+            .collect();
+        let count = names.len();
+        let width = ui.available_width().max(520.0);
+        let height = if count <= 2 {
+            178.0
+        } else if count <= 4 {
+            300.0
+        } else {
+            350.0
+        };
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, egui::CornerRadius::same(4), p.panel_alt);
+        painter.rect_stroke(
+            rect.shrink(0.5),
+            egui::CornerRadius::same(4),
+            Stroke::new(1.0_f32, p.border),
+            egui::StrokeKind::Inside,
+        );
+        let node_w = (width * 0.22).clamp(96.0, 172.0);
+        let node_h = 44.0;
+        let gx = ((rect.width() - node_w) * 0.5 - 22.0).max(48.0);
+        let gy = ((rect.height() - node_h) * 0.5 - 30.0).max(34.0);
+        let mut nodes: Vec<egui::Pos2> = Vec::with_capacity(count);
+        for i in 0..count {
+            let angle = if count == 2 {
+                std::f32::consts::PI * i as f32
+            } else {
+                -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * i as f32 / count as f32
+            };
+            nodes.push(rect.center() + Vec2::new(angle.cos() * gx, angle.sin() * gy));
+        }
+        let mut pairs: std::collections::BTreeMap<(usize, usize), Vec<&ScheduledSummary>> =
+            std::collections::BTreeMap::new();
+        for fixture in schedule {
+            let (Some(&red), Some(&black)) =
+                (index_of.get(&fixture.red), index_of.get(&fixture.black))
+            else {
+                continue;
+            };
+            let pair = if red < black {
+                (red, black)
+            } else {
+                (black, red)
+            };
+            pairs.entry(pair).or_default().push(fixture);
+        }
+        let mut edges: Vec<(u32, Vec<egui::Pos2>)> = Vec::new();
+        for ((a, b), fixtures) in &pairs {
+            let start = nodes[*a];
+            let end = nodes[*b];
+            let mid = start + (end - start) * 0.5;
+            let delta = end - start;
+            let length = delta.length();
+            let perp = if length > 1.0 {
+                Vec2::new(-delta.y / length, delta.x / length)
+            } else {
+                Vec2::ZERO
+            };
+            let legs = fixtures.len();
+            for (leg_index, fixture) in fixtures.iter().enumerate() {
+                let bend: f32 = if legs <= 1 {
+                    0.0
+                } else {
+                    (leg_index as f32 - (legs as f32 - 1.0) * 0.5_f32) * 26.0_f32
+                };
+                let control = mid + perp * bend;
+                let points: Vec<egui::Pos2> = (0..=24)
+                    .map(|step| {
+                        let t = step as f32 / 24.0;
+                        let inv = 1.0 - t;
+                        start + (control - start) * (2.0 * inv * t) + (end - start) * (t * t)
+                    })
+                    .collect();
+                let result = results.get(&fixture.game).map(|(result, _)| *result);
+                let live = live_games.contains(&fixture.game);
+                let color = match result {
+                    Some(GameResult::RedWin) => p.red_soft.gamma_multiply(0.72),
+                    Some(GameResult::BlackWin) => p.jade.gamma_multiply(0.8),
+                    Some(GameResult::Draw) => p.muted,
+                    None if live => p.jade,
+                    None => p.border_hi,
+                };
+                let stroke = Stroke::new(
+                    if live {
+                        2.2_f32
+                    } else if result.is_some() {
+                        1.6_f32
+                    } else {
+                        1.2_f32
+                    },
+                    color,
+                );
+                painter.add(egui::Shape::line(points.clone(), stroke));
+                edges.push((fixture.game, points));
+            }
+        }
+        let pointer = response.hover_pos();
+        let mut hovered: Option<u32> = None;
+        if let Some(pointer) = pointer {
+            let mut nearest = 10.0_f32;
+            for (game, points) in &edges {
+                for segment in points.windows(2) {
+                    let distance = point_to_segment_distance(pointer, segment[0], segment[1]);
+                    if distance < nearest {
+                        nearest = distance;
+                        hovered = Some(*game);
+                    }
+                }
+            }
+        }
+        if let Some(game) = hovered {
+            if let Some((_, points)) = edges.iter().find(|(game_number, _)| *game_number == game) {
+                painter.add(egui::Shape::line(
+                    points.clone(),
+                    Stroke::new(3.0_f32, p.text_soft.gamma_multiply(0.65)),
+                ));
+            }
+        }
+        for (index, center) in nodes.iter().enumerate() {
+            let node_rect = egui::Rect::from_center_size(*center, Vec2::new(node_w, node_h));
+            painter.rect_filled(node_rect, egui::CornerRadius::same(5), p.panel);
+            painter.rect_stroke(
+                node_rect,
+                egui::CornerRadius::same(5),
+                Stroke::new(1.0_f32, p.border_hi),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                *center + Vec2::new(0.0, -6.0),
+                Align2::CENTER_CENTER,
+                truncate_chars(&names[index], 16),
+                FontId::proportional(11.5),
+                p.text,
+            );
+            if let Some(points) = points_by_name.get(&names[index]) {
+                painter.text(
+                    *center + Vec2::new(0.0, 10.0),
+                    Align2::CENTER_CENTER,
+                    i18n::pick(format!("{points:.1} 分"), format!("{points:.1} pts")),
+                    FontId::proportional(9.5),
+                    p.muted,
+                );
+            }
+        }
+        if let Some(game) = hovered {
+            if let Some(fixture) = schedule.iter().find(|fixture| fixture.game == game) {
+                let state = if let Some((result, detail)) = results.get(&game) {
+                    i18n::pick(
+                        format!("已结束 · {}（{}）", result.label_zh(), detail),
+                        format!("Finished · {} ({detail})", result.pgn()),
+                    )
+                } else if live_games.contains(&game) {
+                    i18n::t("进行中", "Live").to_string()
+                } else {
+                    i18n::t("待赛", "Scheduled").to_string()
+                };
+                response.clone().on_hover_text(i18n::pick(
+                    format!(
+                        "第 {} 盘 · 第 {} 轮\n红：{}  vs  黑：{}\n{}\n点击查看该盘",
+                        game, fixture.round, fixture.red, fixture.black, state
+                    ),
+                    format!(
+                        "Game {} · round {}\nRed: {}  vs  Black: {}\n{}\nClick to view this game",
+                        game, fixture.round, fixture.red, fixture.black, state
+                    ),
+                ));
+            }
+        }
+        if response.clicked() {
+            return hovered;
+        }
+        None
+    }
+
+    fn league_module(&mut self, ui: &mut Ui) {
+        let p = theme::p();
+        let locked = self.is_locked();
+        let mut draft = self.config.game.league.clone();
+        let mut apply = false;
+        let mut start = false;
+        let engine_count = self.config.selected.len();
+        let applied_league = self.config.game.league.clone();
+        let applied_total = self.config.game.total_games;
+        let applied_parallel = self.config.game.parallel_games;
+        let mut parallel_draft = applied_parallel;
+        let schedule = self.league_display_schedule();
+        let mut standings = self.scoreboard.clone();
+        standings.sort_by(|a, b| {
+            b.points
+                .partial_cmp(&a.points)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.wins.cmp(&a.wins))
+                .then_with(|| a.losses.cmp(&b.losses))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        let results: std::collections::HashMap<u32, (GameResult, String)> = self
+            .history
+            .iter()
+            .map(|row| (row.game, (row.result, row.reason_label.clone())))
+            .collect();
+        let points_by_name: std::collections::HashMap<String, f64> = standings
+            .iter()
+            .map(|row| (row.name.clone(), row.points))
+            .collect();
+        let current_game = self.current_game;
+        let phase = self.phase;
+        let match_active = matches!(
+            phase,
+            Phase::Initializing | Phase::Running | Phase::Pausing | Phase::Paused | Phase::Stopping
+        );
+        let mut live_games: std::collections::HashSet<u32> = if match_active {
+            self.parallel_games
+                .iter()
+                .filter(|(_, state)| !state.finished)
+                .map(|(game, _)| *game)
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
+        if let Some(game) = current_game {
+            if match_active {
+                live_games.insert(game);
+            }
+        }
+        let finished_games = self.finished_games;
+        let total_games = self.total_games;
+        let legs_label = |legs: u32| -> String {
+            match legs {
+                1 => i18n::t(
+                    "单循环（每对 1 盘）",
+                    "Single round robin (1 game per pair)",
+                )
+                .into(),
+                2 => i18n::t(
+                    "双循环（每对 2 盘）",
+                    "Double round robin (2 games per pair)",
+                )
+                .into(),
+                3 => i18n::t(
+                    "三循环（每对 3 盘）",
+                    "Triple round robin (3 games per pair)",
+                )
+                .into(),
+                4 => i18n::t(
+                    "四循环（每对 4 盘）",
+                    "Quadruple round robin (4 games per pair)",
+                )
+                .into(),
+                other => format!("{other} 次循环"),
+            }
+        };
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(i18n::t("引擎联赛", "Engine League"))
+                        .size(15.0)
+                        .strong()
+                        .color(p.text),
+                );
+                let (status, status_color) = match phase {
+                    Phase::Running | Phase::Initializing | Phase::Pausing | Phase::Paused
+                    | Phase::Stopping => (i18n::t("进行中", "Live"), p.jade),
+                    Phase::Finished => (i18n::t("已结束", "Finished"), p.text_soft),
+                    Phase::Idle if finished_games > 0 && finished_games < total_games => {
+                        (i18n::t("未完成", "Unfinished"), p.amber)
+                    }
+                    Phase::Idle => (i18n::t("筹备中", "Setup"), p.muted),
+                };
+                ui.label(RichText::new(format!("· {status}")).size(11.5).color(status_color));
+                let applied = applied_league.enabled;
+                ui.label(
+                    RichText::new(if applied {
+                        i18n::t("联赛轮转编排", "Round-robin league")
+                    } else {
+                        i18n::t("自定义循环", "Custom schedule")
+                    })
+                    .size(10.5)
+                    .color(p.faint),
+                );
+            });
+            ui.label(
+                RichText::new(i18n::t(
+                    "赛事流程：① 勾选至少 2 个引擎　② 设置联赛名称与循环次数　③ 应用联赛设置　④ 开始对战，积分榜与赛程自动更新。",
+                    "Flow: 1) select at least two engines  2) name the league and choose legs  3) apply the league setup  4) start and follow the live table and fixtures.",
+                ))
+                .size(10.8)
+                .color(p.muted),
+            );
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(5.0);
+            if locked {
+                ui.label(
+                    RichText::new(i18n::pick(
+                        format!(
+                            "当前联赛：{}　·　并行 {} 盘",
+                            applied_league.name, applied_parallel
+                        ),
+                        format!(
+                            "Current league: {}  ·  {} parallel games",
+                            applied_league.name, applied_parallel
+                        ),
+                    ))
+                    .size(11.5)
+                    .color(p.text_soft),
+                );
+            } else {
+                ui.checkbox(
+                    &mut draft.enabled,
+                    i18n::t("启用联赛轮转编排", "Enable round-robin league schedule"),
+                )
+                .on_hover_text(i18n::t(
+                    "启用后总盘数固定为 每对引擎循环次数 × 组合数，并按轮编排；关闭则恢复自定义总盘数的普通循环。",
+                    "When enabled, total games = legs × pairs and fixtures are grouped into proper rounds. Turn off to use the custom schedule again.",
+                ));
+                if draft.enabled {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(i18n::t("联赛名称", "League name"))
+                                .size(11.0)
+                                .color(p.muted),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut draft.name)
+                                .desired_width(170.0)
+                                .hint_text(i18n::t("例如：春季联赛", "e.g. Spring League")),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(i18n::t("赛制", "Format"))
+                                .size(11.0)
+                                .color(p.muted),
+                        );
+                        egui::ComboBox::from_id_salt("league_legs_combo")
+                            .selected_text(legs_label(draft.legs))
+                            .width(190.0)
+                            .show_ui(ui, |ui| {
+                                for legs in 1..=4 {
+                                    ui.selectable_value(&mut draft.legs, legs, legs_label(legs));
+                                }
+                            });
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(i18n::t("同时对局", "Parallel"))
+                                .size(11.0)
+                                .color(p.muted),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut parallel_draft)
+                                .range(1..=8)
+                                .speed(1.0),
+                        )
+                        .on_hover_text(i18n::t(
+                            "每批同时进行 1～8 盘；批次内各盘独立局面/引擎，整批结束后按赛程顺序统一记分。",
+                            "Run 1–8 games per batch; each game has its own board/engines, and the whole batch is committed in schedule order afterwards.",
+                        ));
+                    });
+                    let expected = (engine_count >= 2)
+                        .then(|| draft.total_games(engine_count).ok())
+                        .flatten();
+                    let rounds = if engine_count >= 2 {
+                        let per_leg = if engine_count % 2 == 0 {
+                            engine_count as u32 - 1
+                        } else {
+                            engine_count as u32
+                        };
+                        per_leg * draft.legs
+                    } else {
+                        0
+                    };
+                    match expected {
+                        Some(expected) => {
+                            ui.label(
+                                RichText::new(i18n::pick(
+                                    format!(
+                                        "{engine_count} 位棋手 · {rounds} 轮 · 共 {expected} 场（当前总盘数 {applied_total}）"
+                                    ),
+                                    format!(
+                                        "{engine_count} players · {rounds} rounds · {expected} games (current total {applied_total})"
+                                    ),
+                                ))
+                                .size(11.0)
+                                .color(if applied_league.enabled && applied_total == expected {
+                                    p.text_soft
+                                } else {
+                                    p.amber
+                                }),
+                            );
+                        }
+                        None => {
+                            ui.label(
+                                RichText::new(i18n::t(
+                                    "请先在左侧勾选至少两个引擎，再应用联赛设置。",
+                                    "Select at least two engines on the left before applying the league setup.",
+                                ))
+                                .size(11.0)
+                                .color(p.amber),
+                            );
+                        }
+                    }
+                } else {
+                    ui.label(
+                        RichText::new(i18n::t(
+                            "未启用联赛编排：当前仍按“对战设置”的总盘数循环。启用后会按圆桌轮转分组，每轮每位棋手最多一盘。",
+                            "Round-robin scheduling is off: the match uses the custom total from Match settings. Enable it to group fixtures into rounds with each player appearing at most once per round.",
+                        ))
+                        .size(10.8)
+                        .color(p.muted),
+                    );
+                }
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let can_apply = !draft.enabled
+                        || (engine_count >= 2
+                            && draft.validate().is_ok()
+                            && draft.total_games(engine_count).is_ok());
+                    if ui
+                        .add_enabled(
+                            can_apply,
+                            primary_button(
+                                if draft.enabled {
+                                    i18n::t("应用联赛设置", "Apply league setup")
+                                } else {
+                                    i18n::t("保存并退出联赛编排", "Save & leave league mode")
+                                },
+                                150.0,
+                            ),
+                        )
+                        .on_hover_text(i18n::t(
+                            "应用后会按当前勾选引擎与循环次数重写总盘数，并生成轮转赛程；下一场开始时生效。",
+                            "Apply rewrites total games from the selected engines and legs and generates round-robin fixtures for the next match.",
+                        ))
+                        .clicked()
+                    {
+                        apply = true;
+                    }
+                    let league_ready = applied_league.enabled
+                        && engine_count >= 2
+                        && applied_league
+                            .total_games(engine_count)
+                            .ok()
+                            .is_some_and(|expected| expected == applied_total)
+                        && draft == applied_league
+                        && parallel_draft == applied_parallel;
+                    if ui
+                        .add_enabled(!locked && league_ready, secondary_button(i18n::t("开始联赛", "Start league"), 110.0))
+                        .on_hover_text(i18n::t(
+                            "使用已应用的联赛赛程开始对战（顶部“开始对战”效果相同）",
+                            "Start with the applied league schedule (same as Start Match at the top)",
+                        ))
+                        .clicked()
+                    {
+                        start = true;
+                    }
+                    if draft != applied_league && !apply {
+                        ui.label(
+                            RichText::new(i18n::t("有尚未应用的修改", "Unapplied changes"))
+                                .size(10.5)
+                                .color(p.amber),
+                        );
+                    }
+                });
+            }
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(5.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(i18n::t("积分榜", "Standings"))
+                        .size(13.0)
+                        .strong()
+                        .color(p.text_soft),
+                );
+                ui.label(
+                    RichText::new(i18n::t("胜 1 · 和 0.5 · 负 0", "Win 1 · Draw 0.5 · Loss 0"))
+                        .size(10.5)
+                        .color(p.faint),
+                );
+                if finished_games > 0 {
+                    ui.label(
+                        RichText::new(i18n::pick(
+                            format!("已赛 {finished_games} / {total_games}"),
+                            format!("Played {finished_games} / {total_games}"),
+                        ))
+                        .size(10.5)
+                        .color(p.muted),
+                    );
+                }
+                if phase == Phase::Finished
+                    && finished_games >= total_games
+                    && !standings.is_empty()
+                {
+                    let champion = standings[0].name.clone();
+                    ui.label(
+                        RichText::new(i18n::pick(
+                            format!("冠军：{champion}"),
+                            format!("Champion: {champion}"),
+                        ))
+                        .size(11.5)
+                        .strong()
+                        .color(p.amber),
+                    );
+                }
+            });
+            if standings.is_empty() {
+                ui.label(
+                    RichText::new(i18n::t(
+                        "尚无积分。应用联赛设置并开始对战后，这里实时显示排名、胜和负与积分。",
+                        "No standings yet. Apply a league setup and start playing to see rank, wins/draws/losses and points here.",
+                    ))
+                    .size(11.0)
+                    .color(p.muted),
+                );
+            } else {
+                egui::Grid::new("league_standings_grid")
+                    .striped(true)
+                    .num_columns(7)
+                    .spacing([14.0, 4.0])
+                    .show(ui, |ui| {
+                        for header in [
+                            "#",
+                            i18n::t("引擎", "Engine"),
+                            i18n::t("场", "P"),
+                            i18n::t("胜", "W"),
+                            i18n::t("和", "D"),
+                            i18n::t("负", "L"),
+                            i18n::t("积分", "Pts"),
+                        ] {
+                            ui.label(
+                                RichText::new(header)
+                                    .size(10.3)
+                                    .strong()
+                                    .color(p.muted),
+                            );
+                        }
+                        ui.end_row();
+                        for (index, row) in standings.iter().enumerate() {
+                            let rank = index + 1;
+                            ui.label(
+                                RichText::new(rank.to_string())
+                                    .size(11.5)
+                                    .strong()
+                                    .color(if rank == 1 { p.amber } else { p.muted }),
+                            );
+                            ui.label(
+                                RichText::new(&row.name)
+                                    .size(11.8)
+                                    .strong()
+                                    .color(p.text),
+                            );
+                            for value in [row.games, row.wins, row.draws, row.losses] {
+                                ui.label(
+                                    RichText::new(value.to_string())
+                                        .size(11.5)
+                                        .monospace()
+                                        .color(p.text_soft),
+                                );
+                            }
+                            ui.label(
+                                RichText::new(format!("{:.1}", row.points))
+                                    .size(11.8)
+                                    .strong()
+                                    .monospace()
+                                    .color(p.jade),
+                            );
+                            ui.end_row();
+                        }
+                    });
+            }
+            if schedule.len() >= 2 {
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(5.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(i18n::t("对战关系图", "Match graph"))
+                            .size(13.0)
+                            .strong()
+                            .color(p.text_soft),
+                    );
+                    ui.label(
+                        RichText::new(i18n::t(
+                            "节点=引擎，连线=一场对局（多循环以弧线错开）；点击连线查看该盘",
+                            "Nodes = engines, lines = games (legs are separate arcs); click a line to view that game",
+                        ))
+                        .size(10.5)
+                        .color(p.faint),
+                    );
+                });
+                if let Some(game) = self.league_relation_graph(
+                    ui,
+                    &schedule,
+                    &results,
+                    &live_games,
+                    &points_by_name,
+                ) {
+                    self.open_game_view(game);
+                }
+                ui.label(
+                    RichText::new(i18n::t(
+                        "连线：红/蓝=红胜/黑胜，灰=和棋，亮蓝=进行中，暗灰=待赛；悬停看盘号与结果。已归档的盘点击后打开棋谱预览，内存中的盘切换主棋盘。",
+                        "Lines: red/blue = Red/Black win, grey = draw, bright blue = live, dim = upcoming. Hover for game details; archived games open the record preview, in-memory games switch the main board.",
+                    ))
+                    .size(9.8)
+                    .color(p.muted),
+                );
+            }
+            if !schedule.is_empty() {
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(5.0);
+                let rounds_count = schedule.iter().map(|game| game.round).max().unwrap_or(0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(i18n::t("赛程与结果", "Fixtures & results"))
+                            .size(13.0)
+                            .strong()
+                            .color(p.text_soft),
+                    );
+                    ui.label(
+                        RichText::new(i18n::pick(
+                            format!("{rounds_count} 轮 · {} 场", schedule.len()),
+                            format!("{rounds_count} rounds · {} games", schedule.len()),
+                        ))
+                        .size(10.5)
+                        .color(p.faint),
+                    );
+                });
+                ScrollArea::vertical()
+                    .id_salt("league_fixture_scroll")
+                    .auto_shrink([false, false])
+                    .max_height(250.0)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let mut current_round = 0;
+                        for fixture in &schedule {
+                            if fixture.round != current_round {
+                                current_round = fixture.round;
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(i18n::pick(
+                                        format!("第 {} 轮", current_round),
+                                        format!("Round {}", current_round),
+                                    ))
+                                    .size(10.5)
+                                    .strong()
+                                    .color(p.muted),
+                                );
+                            }
+                            let live = live_games.contains(&fixture.game);
+                            let (state, state_color) = if let Some((result, _detail)) =
+                                results.get(&fixture.game)
+                            {
+                                let label = match result {
+                                    GameResult::RedWin => i18n::t("红胜", "Red win"),
+                                    GameResult::BlackWin => i18n::t("黑胜", "Black win"),
+                                    GameResult::Draw => i18n::t("和棋", "Draw"),
+                                };
+                                (label.to_string(), p.text_soft)
+                            } else if live {
+                                (i18n::t("进行中", "Live").to_string(), p.jade)
+                            } else if fixture.game <= finished_games {
+                                (i18n::t("已结束", "Finished").to_string(), p.muted)
+                            } else {
+                                (i18n::t("待赛", "Scheduled").to_string(), p.faint)
+                            };
+                            egui::Frame::new()
+                                .fill(if live { p.card_selected } else { Color32::TRANSPARENT })
+                                .corner_radius(3.0)
+                                .inner_margin(egui::Margin::symmetric(5, 2))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("#{:02}", fixture.game))
+                                                .size(10.5)
+                                                .monospace()
+                                                .color(p.faint),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&fixture.red)
+                                                    .size(11.0)
+                                                    .color(p.red_soft),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.label(RichText::new("vs").size(10.0).color(p.faint));
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&fixture.black)
+                                                    .size(11.0)
+                                                    .color(p.jade),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            let response = ui.label(
+                                                RichText::new(state)
+                                                    .size(10.2)
+                                                    .monospace()
+                                                    .color(state_color),
+                                            );
+                                            if let Some((_result, detail)) =
+                                                results.get(&fixture.game)
+                                            {
+                                                response.on_hover_text(detail);
+                                            }
+                                        });
+                                    });
+                                });
+                        }
+                    });
+            }
+        });
+        // 模块内的控件同样即时生效：勾选“启用联赛轮转编排”或改名称/赛制/
+        // 并行盘数后，本帧立即写回配置并计算总盘数，不再要求额外点“应用”。
+        if !locked && (draft != applied_league || parallel_draft != applied_parallel) {
+            apply = true;
+        }
+        if apply {
+            let count = self.config.selected.len();
+            if draft.enabled {
+                match draft.validate().and_then(|_| draft.total_games(count)) {
+                    Ok(expected) => {
+                        self.config.game.league = draft.clone();
+                        self.config.game.total_games = expected;
+                        self.config.game.parallel_games = parallel_draft;
+                        self.match_schedule.clear();
+                        self.dirty = true;
+                        self.set_notice(
+                            format!(
+                                "已应用联赛设置「{}」：{} 位棋手，循环 {} 次，共 {} 场，每批并行 {} 盘；点击“开始联赛”开赛。",
+                                draft.name.trim(),
+                                count,
+                                draft.legs,
+                                expected,
+                                parallel_draft
+                            ),
+                            false,
+                        );
+                    }
+                    Err(error) => self.set_notice(format!("无法应用联赛设置：{error}"), true),
+                }
+            } else {
+                self.config.game.league = draft.clone();
+                self.config.game.parallel_games = parallel_draft;
+                self.match_schedule.clear();
+                self.dirty = true;
+                self.set_notice(
+                    "已保存并退出联赛编排；当前恢复为自定义总盘数循环赛。",
+                    false,
+                );
+            }
+        }
+        if start {
+            self.start_match();
+        }
+    }
+
     fn stats_settings_ui(&mut self, ui: &mut Ui) {
         let p = theme::p();
         let mut game = self.config.game.clone();
@@ -3249,27 +4589,80 @@ impl GuiApp {
         }
     }
 
-    /// 画一张评估曲线：横轴步数，纵轴为红方视角评分（兵卒/百分）。正值为红优，负值为黑优。
+    /// 双视角局势图：同一张图、同一组步数，同时画出红方视角与黑方视角两条
+    /// 折线（互为镜像）。红线上扬=红优，蓝线（黑方视角）上扬=黑优；悬停查看
+    /// 双方的评分、差值倍率与最佳着法。实时统计面板与棋谱复盘共用此函数。
     pub(super) fn draw_evaluation_chart(ui: &mut Ui, points: Vec<crate::events::EvaluationPoint>) {
         if points.is_empty() {
             return;
         }
         let p = theme::p();
-        let desired = Vec2::new(ui.available_width().max(240.0), 150.0);
+        let desired = Vec2::new(ui.available_width().max(240.0), 172.0);
         let (rect, response) = ui.allocate_exact_size(desired, Sense::hover());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, egui::CornerRadius::same(8), p.panel_alt);
+        painter.rect_filled(rect, egui::CornerRadius::same(4), p.panel_alt);
+        painter.rect_stroke(
+            rect.shrink(0.5),
+            egui::CornerRadius::same(4),
+            Stroke::new(1.0_f32, p.border),
+            egui::StrokeKind::Inside,
+        );
         let plot = egui::Rect::from_min_max(
-            rect.min + Vec2::new(10.0, 8.0),
-            rect.max - Vec2::new(10.0, 8.0),
+            rect.min + Vec2::new(12.0, 26.0),
+            rect.max - Vec2::new(12.0, 10.0),
         );
         let mid_y = plot.center().y;
+        // 原生图表式网格：四等分水平参考线与中线。
+        for (frac, stroke) in [
+            (0.0, Stroke::new(1.0_f32, p.border)),
+            (0.25, Stroke::new(0.7_f32, p.border.gamma_multiply(0.55))),
+            (0.5, Stroke::new(1.0_f32, p.border_hi)),
+            (0.75, Stroke::new(0.7_f32, p.border.gamma_multiply(0.55))),
+            (1.0, Stroke::new(1.0_f32, p.border)),
+        ] {
+            let y = plot.top() + plot.height() * frac;
+            painter.line_segment(
+                [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
+                stroke,
+            );
+        }
+        // 图例放在图表内侧左上角。
+        let legend_y = rect.top() + 9.0;
         painter.line_segment(
             [
-                egui::pos2(plot.left(), mid_y),
-                egui::pos2(plot.right(), mid_y),
+                egui::pos2(rect.left() + 13.0, legend_y),
+                egui::pos2(rect.left() + 29.0, legend_y),
             ],
-            Stroke::new(1.0_f32, p.border_hi),
+            Stroke::new(2.0_f32, p.red_soft),
+        );
+        painter.text(
+            egui::pos2(rect.left() + 34.0, legend_y),
+            Align2::LEFT_CENTER,
+            i18n::t("红方视角", "Red perspective"),
+            FontId::proportional(9.5),
+            p.red_soft,
+        );
+        let black_legend_x = rect.left() + 105.0;
+        painter.line_segment(
+            [
+                egui::pos2(black_legend_x, legend_y),
+                egui::pos2(black_legend_x + 16.0, legend_y),
+            ],
+            Stroke::new(2.0_f32, p.jade),
+        );
+        painter.text(
+            egui::pos2(black_legend_x + 21.0, legend_y),
+            Align2::LEFT_CENTER,
+            i18n::t("黑方视角", "Black perspective"),
+            FontId::proportional(9.5),
+            p.jade,
+        );
+        painter.text(
+            egui::pos2(rect.right() - 12.0, legend_y),
+            Align2::RIGHT_CENTER,
+            i18n::t("正值为该方占优", "positive = that side is better"),
+            FontId::proportional(9.0),
+            p.faint,
         );
         let max_abs = points
             .iter()
@@ -3277,52 +4670,54 @@ impl GuiApp {
             .fold(50.0_f64, f64::max)
             .max(100.0);
         let max_ply = points.iter().map(|pt| pt.ply).max().unwrap_or(1).max(1) as f32;
-        let x_for = |ply: f32| plot.left() + plot.width() * (ply / max_ply);
+        let x_for = |ply: f32| plot.left() + plot.width() * (ply / max_ply).clamp(0.0, 1.0);
         let y_for = |value: f64| {
             let frac = (value / max_abs).clamp(-1.0, 1.0) as f32;
-            mid_y - frac * (plot.height() * 0.46)
+            mid_y - frac * (plot.height() * 0.44)
         };
-        // 红优区域淡红/黑优区域淡绿底色条，让方向更直观。
-        let positive = egui::Rect::from_min_max(
-            egui::pos2(plot.left(), plot.top()),
-            egui::pos2(plot.right(), mid_y),
-        );
-        painter.rect_filled(
-            positive,
-            egui::CornerRadius::same(3),
-            p.red_dim.gamma_multiply(0.35),
-        );
-        let mut line: Vec<egui::Pos2> = Vec::new();
-        for point in &points {
-            let x = x_for(point.ply as f32);
-            let y = y_for(point.plot_value());
-            if let Some(prev) = line.last() {
-                painter.line_segment([*prev, egui::pos2(x, y)], Stroke::new(1.8_f32, p.jade));
-            }
-            line.push(egui::pos2(x, y));
+        let red_line: Vec<egui::Pos2> = points
+            .iter()
+            .map(|pt| egui::pos2(x_for(pt.ply as f32), y_for(pt.plot_value_for(Color::Red))))
+            .collect();
+        let black_line: Vec<egui::Pos2> = points
+            .iter()
+            .map(|pt| egui::pos2(x_for(pt.ply as f32), y_for(pt.plot_value_for(Color::Black))))
+            .collect();
+        for window in red_line.windows(2) {
+            painter.line_segment(
+                [window[0], window[1]],
+                Stroke::new(1.8_f32, p.red_soft.gamma_multiply(0.82)),
+            );
         }
-        for point in &points {
-            let x = x_for(point.ply as f32);
-            let y = y_for(point.plot_value());
-            let color = if point.plot_value() >= 0.0 {
-                p.red_soft
-            } else {
-                p.jade
-            };
-            painter.circle_filled(egui::pos2(x, y), 2.6, color);
+        for window in black_line.windows(2) {
+            painter.line_segment(
+                [window[0], window[1]],
+                Stroke::new(1.8_f32, p.jade.gamma_multiply(0.82)),
+            );
         }
+        for (red, black) in red_line.iter().zip(black_line.iter()) {
+            painter.circle_filled(*red, 2.3, p.red_soft.gamma_multiply(0.85));
+            painter.circle_filled(*black, 2.3, p.jade.gamma_multiply(0.85));
+        }
+        // 左侧刻度 / 方向文字；图例在上方，不占用这些轴标签。
         painter.text(
             egui::pos2(plot.left() + 4.0, plot.top() + 2.0),
             Align2::LEFT_TOP,
-            format!("红优 +{:.1}", max_abs / 100.0),
-            FontId::monospace(9.5),
+            i18n::pick(
+                format!("红优 +{:.1}", max_abs / 100.0),
+                format!("Red +{:.1}", max_abs / 100.0),
+            ),
+            FontId::monospace(9.0),
             p.red_soft,
         );
         painter.text(
             egui::pos2(plot.left() + 4.0, plot.bottom() - 2.0),
             Align2::LEFT_BOTTOM,
-            format!("黑优 -{:.1}", max_abs / 100.0),
-            FontId::monospace(9.5),
+            i18n::pick(
+                format!("黑优 +{:.1}", max_abs / 100.0),
+                format!("Black +{:.1}", max_abs / 100.0),
+            ),
+            FontId::monospace(9.0),
             p.jade,
         );
         painter.text(
@@ -3332,31 +4727,53 @@ impl GuiApp {
                 format!("第 {} 步", max_ply as u32),
                 format!("ply {}", max_ply as u32),
             ),
-            FontId::monospace(9.5),
+            FontId::monospace(9.0),
             p.faint,
         );
-        // 悬停查看某一步的评估与最佳着法。
+        let mut hover_tip: Option<String> = None;
         if let Some(pointer) = response.hover_pos() {
             let ply = (((pointer.x - plot.left()) / plot.width().max(1.0)) * max_ply)
                 .round()
                 .clamp(1.0, max_ply) as u32;
             if let Some(point) = points.iter().min_by_key(|pt| pt.ply.abs_diff(ply)) {
+                let x = x_for(point.ply as f32);
+                painter.line_segment(
+                    [egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())],
+                    Stroke::new(1.0_f32, p.border_hi),
+                );
+                let ry = y_for(point.plot_value_for(Color::Red));
+                let by = y_for(point.plot_value_for(Color::Black));
+                painter.circle_stroke(egui::pos2(x, ry), 4.5, Stroke::new(1.5_f32, p.red_soft));
+                painter.circle_stroke(egui::pos2(x, by), 4.5, Stroke::new(1.5_f32, p.jade));
                 let best = point
                     .best_notation
                     .clone()
                     .or_else(|| point.best_move.clone())
                     .unwrap_or_default();
-                response.clone().on_hover_text(format!(
-                    "第 {} 步 · {} · 最佳：{}",
-                    point.ply,
-                    point.display(),
-                    if best.is_empty() {
-                        "—"
-                    } else {
-                        best.as_str()
-                    }
+                hover_tip = Some(i18n::pick(
+                    format!(
+                        "第 {} 步\n红方视角：{}（{}）\n黑方视角：{}（{}）\n最佳着法：{}",
+                        point.ply,
+                        point.display_for(Color::Red),
+                        point.plot_value_for(Color::Red) / 100.0,
+                        point.display_for(Color::Black),
+                        point.plot_value_for(Color::Black) / 100.0,
+                        if best.is_empty() { "—" } else { best.as_str() },
+                    ),
+                    format!(
+                        "Ply {}\nRed perspective: {} ({:+.2})\nBlack perspective: {} ({:+.2})\nBest move: {}",
+                        point.ply,
+                        point.display_for(Color::Red),
+                        point.plot_value_for(Color::Red) / 100.0,
+                        point.display_for(Color::Black),
+                        point.plot_value_for(Color::Black) / 100.0,
+                        if best.is_empty() { "—" } else { best.as_str() },
+                    ),
                 ));
             }
+        }
+        if let Some(tip) = hover_tip {
+            response.on_hover_text(tip);
         }
     }
 
@@ -3460,7 +4877,7 @@ impl GuiApp {
                     } else {
                         p.panel_alt
                     })
-                    .corner_radius(7.0)
+                    .corner_radius(4.0)
                     .inner_margin(egui::Margin::symmetric(8, 5))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -3531,6 +4948,16 @@ fn zone_label(zone: ModuleZone) -> &'static str {
         ModuleZone::Main => i18n::t("主区域", "Main"),
         ModuleZone::Right => i18n::t("右侧栏", "Right"),
     }
+}
+
+fn point_to_segment_distance(point: egui::Pos2, start: egui::Pos2, end: egui::Pos2) -> f32 {
+    let segment = end - start;
+    let length_squared = segment.length_sq();
+    if length_squared <= 0.0001 {
+        return point.distance(start);
+    }
+    let t = ((point - start).dot(segment) / length_squared).clamp(0.0, 1.0);
+    point.distance(start + segment * t)
 }
 
 /// 在评估序列中找出相邻两点评分变化（以兵/百分计）最大的一处，返回其 ply。

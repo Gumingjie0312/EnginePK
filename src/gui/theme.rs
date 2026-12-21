@@ -1,14 +1,14 @@
-//! 多主题视觉系统：墨玉 / 夜蓝 / 朱砂 / 宣纸，以及舒适/紧凑两套密度。
+//! 多主题视觉系统：石墨 / 夜蓝 / 暖褐 / 浅色，以及舒适/紧凑两套密度。
 
 use eframe::egui::{self, Color32, FontData, FontFamily, FontId, Stroke, TextStyle, Vec2};
 use std::fs;
 use std::sync::{Arc, OnceLock, RwLock};
 
 pub const THEMES: [(&str, &str, &str); 4] = [
-    ("ink", "墨玉", "深墨绿底 · 玉色强调"),
-    ("midnight", "夜蓝", "午夜蓝底 · 电光青强调"),
-    ("cinnabar", "朱砂", "暖墨棕底 · 朱砂金强调"),
-    ("paper", "宣纸", "浅宣纸底 · 墨绿强调"),
+    ("ink", "石墨", "中性深灰 · 蓝灰强调"),
+    ("midnight", "夜蓝", "冷灰蓝底 · 钢蓝强调"),
+    ("cinnabar", "暖褐", "暖灰底 · 铜色强调"),
+    ("paper", "浅色", "浅灰底 · 深蓝强调"),
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -56,143 +56,143 @@ pub fn palette(name: &str) -> Palette {
     match name {
         "midnight" => Palette {
             dark: true,
-            bg: rgb(8, 13, 25),
-            header_bg: rgb(10, 17, 32),
-            sidebar_bg: rgb(10, 16, 29),
-            panel: rgb(17, 27, 46),
-            panel_alt: rgb(13, 21, 36),
-            card_alt: rgb(23, 36, 59),
-            card_hover: rgb(30, 47, 76),
-            card_selected: rgb(22, 42, 68),
-            input_bg: rgb(9, 15, 28),
-            border: rgb(33, 48, 78),
-            border_hi: rgb(54, 77, 116),
-            text: rgb(231, 238, 250),
-            text_soft: rgb(187, 203, 226),
-            muted: rgb(125, 149, 184),
-            faint: rgb(79, 102, 139),
-            jade: rgb(66, 201, 224),
-            jade_dark: rgb(12, 41, 55),
-            jade_dim: rgb(34, 103, 126),
-            amber: rgb(248, 186, 92),
-            amber_dim: rgb(80, 58, 30),
-            red_soft: rgb(245, 122, 111),
-            red_dim: rgb(76, 35, 46),
-            on_accent: rgb(5, 23, 33),
-            thought_pondering: rgb(196, 164, 116),
-            thought_other: rgb(146, 177, 200),
-            board_bg: rgb(27, 30, 43),
-            board_line: rgb(144, 164, 198),
-            board_piece_bg: rgb(230, 229, 218),
-            board_red: rgb(196, 64, 64),
-            board_black: rgb(35, 67, 88),
-            board_gold: rgb(250, 200, 106),
-            board_highlight: rgb(255, 223, 118),
+            bg: rgb(18, 23, 31),
+            header_bg: rgb(24, 30, 40),
+            sidebar_bg: rgb(21, 27, 36),
+            panel: rgb(29, 36, 47),
+            panel_alt: rgb(23, 30, 40),
+            card_alt: rgb(37, 45, 57),
+            card_hover: rgb(46, 56, 70),
+            card_selected: rgb(31, 45, 61),
+            input_bg: rgb(18, 24, 33),
+            border: rgb(52, 63, 78),
+            border_hi: rgb(76, 90, 108),
+            text: rgb(232, 238, 247),
+            text_soft: rgb(196, 207, 221),
+            muted: rgb(139, 155, 174),
+            faint: rgb(94, 111, 132),
+            jade: rgb(104, 157, 214),
+            jade_dark: rgb(28, 44, 60),
+            jade_dim: rgb(51, 82, 112),
+            amber: rgb(204, 171, 115),
+            amber_dim: rgb(71, 60, 43),
+            red_soft: rgb(214, 122, 118),
+            red_dim: rgb(68, 43, 48),
+            on_accent: rgb(247, 250, 253),
+            thought_pondering: rgb(178, 166, 137),
+            thought_other: rgb(164, 181, 202),
+            board_bg: rgb(34, 36, 46),
+            board_line: rgb(137, 149, 169),
+            board_piece_bg: rgb(226, 225, 214),
+            board_red: rgb(172, 58, 56),
+            board_black: rgb(39, 59, 75),
+            board_gold: rgb(207, 174, 112),
+            board_highlight: rgb(213, 184, 123),
         },
         "cinnabar" => Palette {
             dark: true,
-            bg: rgb(22, 14, 13),
-            header_bg: rgb(29, 18, 16),
-            sidebar_bg: rgb(26, 16, 15),
-            panel: rgb(40, 25, 22),
-            panel_alt: rgb(32, 20, 18),
-            card_alt: rgb(52, 33, 28),
-            card_hover: rgb(68, 42, 34),
-            card_selected: rgb(60, 29, 25),
-            input_bg: rgb(24, 15, 14),
-            border: rgb(70, 45, 37),
-            border_hi: rgb(104, 67, 50),
-            text: rgb(248, 235, 219),
-            text_soft: rgb(224, 199, 175),
-            muted: rgb(170, 136, 112),
-            faint: rgb(118, 86, 70),
-            jade: rgb(226, 176, 102),
-            jade_dark: rgb(66, 42, 25),
-            jade_dim: rgb(133, 93, 56),
-            amber: rgb(247, 184, 99),
-            amber_dim: rgb(85, 55, 30),
-            red_soft: rgb(239, 112, 96),
-            red_dim: rgb(84, 35, 34),
-            on_accent: rgb(35, 19, 12),
-            thought_pondering: rgb(212, 174, 128),
-            thought_other: rgb(193, 169, 151),
-            board_bg: rgb(50, 33, 26),
-            board_line: rgb(204, 163, 113),
-            board_piece_bg: rgb(241, 229, 202),
-            board_red: rgb(178, 47, 37),
-            board_black: rgb(40, 37, 36),
-            board_gold: rgb(243, 190, 99),
-            board_highlight: rgb(255, 223, 130),
+            bg: rgb(27, 23, 21),
+            header_bg: rgb(35, 30, 27),
+            sidebar_bg: rgb(31, 27, 25),
+            panel: rgb(42, 36, 32),
+            panel_alt: rgb(35, 30, 27),
+            card_alt: rgb(52, 45, 40),
+            card_hover: rgb(65, 55, 48),
+            card_selected: rgb(57, 49, 42),
+            input_bg: rgb(25, 21, 19),
+            border: rgb(73, 63, 54),
+            border_hi: rgb(99, 86, 72),
+            text: rgb(241, 234, 225),
+            text_soft: rgb(211, 197, 180),
+            muted: rgb(163, 147, 128),
+            faint: rgb(116, 102, 88),
+            jade: rgb(188, 148, 96),
+            jade_dark: rgb(54, 43, 29),
+            jade_dim: rgb(104, 82, 56),
+            amber: rgb(207, 161, 93),
+            amber_dim: rgb(79, 60, 35),
+            red_soft: rgb(206, 115, 101),
+            red_dim: rgb(70, 43, 36),
+            on_accent: rgb(28, 21, 14),
+            thought_pondering: rgb(190, 163, 119),
+            thought_other: rgb(175, 164, 147),
+            board_bg: rgb(48, 39, 32),
+            board_line: rgb(188, 156, 115),
+            board_piece_bg: rgb(235, 224, 199),
+            board_red: rgb(167, 55, 41),
+            board_black: rgb(47, 44, 41),
+            board_gold: rgb(210, 171, 110),
+            board_highlight: rgb(216, 181, 119),
         },
         "paper" => Palette {
             dark: false,
-            bg: rgb(242, 238, 226),
-            header_bg: rgb(233, 227, 211),
-            sidebar_bg: rgb(237, 232, 219),
-            panel: rgb(250, 247, 239),
-            panel_alt: rgb(240, 235, 222),
-            card_alt: rgb(233, 226, 209),
-            card_hover: rgb(223, 214, 194),
-            card_selected: rgb(216, 235, 226),
-            input_bg: rgb(255, 253, 247),
-            border: rgb(211, 201, 180),
-            border_hi: rgb(174, 161, 137),
-            text: rgb(32, 45, 42),
-            text_soft: rgb(61, 82, 76),
-            muted: rgb(105, 121, 113),
-            faint: rgb(150, 162, 151),
-            jade: rgb(24, 132, 108),
-            jade_dark: rgb(212, 235, 225),
-            jade_dim: rgb(96, 168, 147),
-            amber: rgb(166, 100, 30),
-            amber_dim: rgb(244, 226, 195),
-            red_soft: rgb(176, 66, 58),
-            red_dim: rgb(247, 223, 216),
+            bg: rgb(240, 241, 242),
+            header_bg: rgb(230, 232, 235),
+            sidebar_bg: rgb(235, 237, 239),
+            panel: rgb(250, 250, 251),
+            panel_alt: rgb(242, 244, 246),
+            card_alt: rgb(233, 235, 238),
+            card_hover: rgb(224, 228, 232),
+            card_selected: rgb(220, 232, 242),
+            input_bg: rgb(255, 255, 255),
+            border: rgb(205, 210, 216),
+            border_hi: rgb(168, 176, 186),
+            text: rgb(30, 35, 40),
+            text_soft: rgb(65, 75, 85),
+            muted: rgb(104, 116, 128),
+            faint: rgb(145, 154, 164),
+            jade: rgb(44, 95, 143),
+            jade_dark: rgb(220, 232, 243),
+            jade_dim: rgb(143, 173, 202),
+            amber: rgb(143, 96, 36),
+            amber_dim: rgb(244, 231, 207),
+            red_soft: rgb(163, 67, 61),
+            red_dim: rgb(248, 224, 222),
             on_accent: rgb(255, 255, 255),
-            thought_pondering: rgb(149, 104, 43),
-            thought_other: rgb(100, 116, 109),
-            board_bg: rgb(226, 205, 165),
-            board_line: rgb(105, 79, 47),
-            board_piece_bg: rgb(252, 242, 213),
-            board_red: rgb(165, 42, 32),
-            board_black: rgb(29, 52, 47),
-            board_gold: rgb(186, 116, 28),
-            board_highlight: rgb(230, 165, 64),
+            thought_pondering: rgb(142, 105, 55),
+            thought_other: rgb(85, 97, 110),
+            board_bg: rgb(220, 205, 179),
+            board_line: rgb(108, 88, 62),
+            board_piece_bg: rgb(248, 239, 219),
+            board_red: rgb(153, 48, 38),
+            board_black: rgb(40, 55, 53),
+            board_gold: rgb(155, 109, 56),
+            board_highlight: rgb(202, 150, 77),
         },
         _ => Palette {
             dark: true,
-            bg: rgb(9, 16, 19),
-            header_bg: rgb(12, 22, 26),
-            sidebar_bg: rgb(11, 20, 24),
-            panel: rgb(19, 32, 37),
-            panel_alt: rgb(15, 27, 31),
-            card_alt: rgb(24, 40, 45),
-            card_hover: rgb(31, 51, 56),
-            card_selected: rgb(18, 35, 37),
-            input_bg: rgb(10, 20, 24),
-            border: rgb(34, 54, 60),
-            border_hi: rgb(54, 81, 86),
-            text: rgb(230, 239, 234),
-            text_soft: rgb(188, 207, 200),
-            muted: rgb(127, 154, 152),
-            faint: rgb(82, 108, 108),
-            jade: rgb(67, 206, 167),
-            jade_dark: rgb(11, 43, 35),
-            jade_dim: rgb(37, 103, 86),
-            amber: rgb(241, 184, 100),
-            amber_dim: rgb(82, 61, 33),
-            red_soft: rgb(241, 121, 108),
-            red_dim: rgb(76, 35, 35),
-            on_accent: rgb(7, 28, 24),
-            thought_pondering: rgb(169, 151, 112),
-            thought_other: rgb(156, 184, 180),
-            board_bg: rgb(35, 31, 26),
-            board_line: rgb(176, 148, 104),
-            board_piece_bg: rgb(234, 224, 200),
-            board_red: rgb(177, 49, 37),
-            board_black: rgb(24, 59, 52),
-            board_gold: rgb(233, 185, 96),
-            board_highlight: rgb(255, 214, 102),
+            bg: rgb(24, 26, 29),
+            header_bg: rgb(32, 35, 39),
+            sidebar_bg: rgb(29, 32, 36),
+            panel: rgb(38, 42, 47),
+            panel_alt: rgb(31, 35, 40),
+            card_alt: rgb(47, 52, 58),
+            card_hover: rgb(58, 64, 72),
+            card_selected: rgb(39, 52, 63),
+            input_bg: rgb(26, 29, 33),
+            border: rgb(62, 68, 76),
+            border_hi: rgb(86, 94, 104),
+            text: rgb(236, 239, 242),
+            text_soft: rgb(201, 208, 215),
+            muted: rgb(148, 158, 169),
+            faint: rgb(102, 112, 122),
+            jade: rgb(79, 141, 196),
+            jade_dark: rgb(35, 49, 63),
+            jade_dim: rgb(55, 86, 112),
+            amber: rgb(207, 168, 100),
+            amber_dim: rgb(77, 62, 40),
+            red_soft: rgb(214, 116, 108),
+            red_dim: rgb(73, 44, 44),
+            on_accent: rgb(248, 250, 252),
+            thought_pondering: rgb(171, 158, 128),
+            thought_other: rgb(170, 183, 197),
+            board_bg: rgb(42, 39, 35),
+            board_line: rgb(165, 146, 118),
+            board_piece_bg: rgb(225, 218, 202),
+            board_red: rgb(162, 58, 47),
+            board_black: rgb(37, 54, 59),
+            board_gold: rgb(195, 164, 110),
+            board_highlight: rgb(210, 177, 112),
         },
     }
 }
@@ -348,9 +348,9 @@ pub fn apply_theme(ctx: &egui::Context, theme_name: &str, density: &str) {
     visuals.override_text_color = Some(palette.text);
     visuals.panel_fill = palette.bg;
     visuals.window_fill = palette.panel;
-    visuals.window_stroke = Stroke::new(1.0_f32, palette.border_hi);
-    visuals.window_corner_radius = egui::CornerRadius::same(14);
-    visuals.menu_corner_radius = egui::CornerRadius::same(8);
+    visuals.window_stroke = Stroke::new(1.0_f32, palette.border);
+    visuals.window_corner_radius = egui::CornerRadius::same(6);
+    visuals.menu_corner_radius = egui::CornerRadius::same(4);
     visuals.extreme_bg_color = palette.input_bg;
     visuals.faint_bg_color = palette.panel_alt;
     visuals.hyperlink_color = palette.jade;
@@ -375,30 +375,39 @@ pub fn apply_theme(ctx: &egui::Context, theme_name: &str, density: &str) {
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, palette.jade_dim);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, palette.jade);
     visuals.widgets.open = visuals.widgets.hovered;
+    for widget in [
+        &mut visuals.widgets.noninteractive,
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        widget.corner_radius = egui::CornerRadius::same(3);
+    }
 
     let compact = density == "compact";
     let mut style = (*ctx.style()).clone();
     style.visuals = visuals;
     style.spacing.item_spacing = if compact {
-        Vec2::new(6.0, 5.0)
+        Vec2::new(6.0, 4.0)
     } else {
-        Vec2::new(8.0, 8.0)
+        Vec2::new(8.0, 6.0)
     };
     style.spacing.button_padding = if compact {
-        Vec2::new(9.0, 4.0)
+        Vec2::new(8.0, 3.0)
     } else {
-        Vec2::new(12.0, 6.0)
+        Vec2::new(10.0, 5.0)
     };
     style.spacing.interact_size = if compact {
-        Vec2::new(34.0, 24.0)
+        Vec2::new(32.0, 23.0)
     } else {
-        Vec2::new(40.0, 28.0)
+        Vec2::new(36.0, 26.0)
     };
-    style.spacing.indent = if compact { 11.0 } else { 14.0 };
+    style.spacing.indent = if compact { 11.0 } else { 12.0 };
     let (body, button, small, heading) = if compact {
-        (12.5, 12.0, 10.8, 19.0)
+        (12.0, 11.5, 10.5, 17.5)
     } else {
-        (13.5, 13.0, 11.5, 21.0)
+        (13.0, 12.5, 11.0, 19.0)
     };
     style
         .text_styles
@@ -423,6 +432,6 @@ pub fn card() -> egui::Frame {
     egui::Frame::new()
         .fill(p.panel)
         .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(14.0)
-        .inner_margin(egui::Margin::same(16))
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::same(14))
 }

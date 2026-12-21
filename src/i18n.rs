@@ -611,6 +611,7 @@ pub fn module_label(id: &str) -> &'static str {
         "thoughts" => t("思考过程", "Thinking"),
         "history" => t("对局记录", "Match History"),
         "records" => t("棋谱导入与云库", "Import & Cloud DB"),
+        "league" => t("引擎联赛", "Engine League"),
         "stats" => t("批量测试统计", "Batch Statistics"),
         "diagnostics" => t("引擎日志与诊断", "Engine Logs & Diagnostics"),
         _ => t("未知模块", "Unknown module"),
