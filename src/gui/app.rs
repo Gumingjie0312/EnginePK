@@ -17,6 +17,7 @@ use crate::session::{
     recover_legacy_temp_records, resolve_record_dir, MatchSession, SessionCurrentGame,
     SessionGameRow, SessionMove, SessionStatus, SESSION_FILE_NAME, SESSION_SCHEMA_VERSION,
 };
+use crate::stats::{GameRecord, MatchStats};
 use crate::thinking_arrow::ThinkingArrow;
 use crate::update::UpdateInfo;
 use crate::variant::xiangqi::notation::piece_short_name;
@@ -255,6 +256,7 @@ struct AddForm {
     name: String,
     path: String,
     args: String,
+    protocol: String,
     error: Option<String>,
 }
 
@@ -265,6 +267,7 @@ impl Default for AddForm {
             name: String::new(),
             path: String::new(),
             args: String::new(),
+            protocol: "uci".into(),
             error: None,
         }
     }
@@ -630,6 +633,29 @@ pub struct GuiApp {
     update_checking: bool,
     /// 最近一次检查更新的结果（`None` = 还没检查过）。
     update_result: Option<Result<UpdateInfo, String>>,
+    /// 最新批量统计（Elo/置信区间/SPRT）。
+    match_stats: Option<MatchStats>,
+    /// 当前盘每步的前台评估（红方视角，按 ply 索引），用于实时评估曲线。
+    evaluation_points: std::collections::BTreeMap<u32, crate::events::EvaluationPoint>,
+    /// 已完成盘次的逐盘结果（逐对统计/SPRT）。
+    game_results: Vec<GameRecord>,
+    /// 引擎日志与崩溃诊断（最近若干条）。
+    engine_diagnostics: Vec<EngineDiagnosticView>,
+    /// 最近一盘的评估曲线（供预览窗口使用）。
+    last_evaluations: Vec<crate::events::EvaluationPoint>,
+    /// 缓存：仅当棋盘局面变化时重新验证的合法局面状态。
+    board_valid_cache: Option<(String, Option<XiangqiPosition>)>,
+}
+
+#[derive(Clone)]
+struct EngineDiagnosticView {
+    game: u32,
+    side: Color,
+    name: String,
+    log_path: String,
+    crash_path: Option<String>,
+    summary: String,
+    tail: Vec<String>,
 }
 
 impl GuiApp {
@@ -656,7 +682,41 @@ impl GuiApp {
                         .parent()
                         .map_or(false, |dir| dir.join("engines").is_dir())
             });
-        let config_path = if exe_config.is_file() {
+        // macOS .app（dmg）包：可执行文件在 Contents/MacOS，配置应写到用户目录，
+        // 首次启动从 Contents/Resources/config.json 复制默认配置。
+        let is_mac_bundle = cfg!(target_os = "macos")
+            && exe_dir.file_name().is_some_and(|name| name == "MacOS")
+            && exe_dir
+                .parent()
+                .and_then(|dir| dir.file_name())
+                .is_some_and(|name| name == "Contents");
+        let mac_user_config = if is_mac_bundle {
+            std::env::var_os("HOME").map(|home| {
+                PathBuf::from(home).join("Library/Application Support/EnginePK/config.json")
+            })
+        } else {
+            None
+        };
+        let env_config_dir = std::env::var_os("ENGINEPK_CONFIG_DIR")
+            .map(PathBuf::from)
+            .filter(|dir| !dir.as_os_str().is_empty());
+        let config_path = if let Some(dir) = &env_config_dir {
+            let _ = fs::create_dir_all(dir);
+            dir.join("config.json")
+        } else if let Some(user_config) = &mac_user_config {
+            if !user_config.is_file() {
+                if let Some(dir) = user_config.parent() {
+                    let _ = fs::create_dir_all(dir);
+                }
+                let bundled = exe_dir
+                    .parent()
+                    .map(|contents| contents.join("Resources/config.json"));
+                if let Some(bundled) = bundled.filter(|path| path.is_file()) {
+                    let _ = fs::copy(bundled, user_config);
+                }
+            }
+            user_config.clone()
+        } else if exe_config.is_file() {
             exe_config
         } else if cwd_config.is_file() {
             cwd_config
@@ -785,6 +845,12 @@ impl GuiApp {
             elapsed_ms: 0,
             update_checking: false,
             update_result: None,
+            match_stats: None,
+            evaluation_points: std::collections::BTreeMap::new(),
+            game_results: Vec::new(),
+            engine_diagnostics: Vec::new(),
+            last_evaluations: Vec::new(),
+            board_valid_cache: None,
         };
         let theme_name = app.config.ui.theme.clone();
         let density = app.config.ui.density.clone();
@@ -899,6 +965,7 @@ impl GuiApp {
         };
         let path = engine.resolved_path(&self.base_dir);
         let args = engine.args.clone();
+        let protocol = engine.protocol.clone();
         let id = engine_id.to_string();
         let cli = self.cli_path.clone();
         let tx = self.worker_tx.clone();
@@ -918,7 +985,9 @@ impl GuiApp {
                     .arg(&path)
                     .arg("--json")
                     .arg("--timeout-sec")
-                    .arg("15");
+                    .arg("15")
+                    .arg("--protocol")
+                    .arg(&protocol);
                 for arg in &args {
                     command.arg("--arg").arg(arg);
                 }
@@ -1080,7 +1149,7 @@ impl GuiApp {
             name: name.clone(),
             path: path.to_string_lossy().into_owned(),
             args,
-            protocol: "uci".into(),
+            protocol: form.protocol.clone(),
             variant: self.config.variant.clone(),
             threads: 1,
             hash_mb: 64,
@@ -1197,6 +1266,8 @@ impl GuiApp {
                     self.current_game = None;
                     self.current_red = None;
                     self.current_black = None;
+                    self.game_results.clear();
+                    self.match_stats = None;
                 }
                 self.thoughts = [ThoughtState::default(), ThoughtState::default()];
                 self.last_moves.clear();
@@ -1212,6 +1283,7 @@ impl GuiApp {
                 red,
                 black,
                 initial_fen,
+                opening,
                 time_control,
                 ..
             } => {
@@ -1221,11 +1293,15 @@ impl GuiApp {
                 self.current_red = Some(red);
                 self.current_black = Some(black);
                 self.current_initial_fen = initial_fen.clone();
+                self.evaluation_points.clear();
                 self.thoughts = [ThoughtState::default(), ThoughtState::default()];
                 self.last_moves.clear();
                 self.clocks = [time_control.game_time_ms; 2];
                 self.clock_anchor = None;
                 self.sync_board_from_fen(&initial_fen, None, true);
+                if let Some(label) = opening {
+                    self.status_message = format!("本盘开局：{label}");
+                }
                 self.mark_session_dirty();
             }
             MatchEvent::EngineReady { .. } => {}
@@ -1285,6 +1361,25 @@ impl GuiApp {
                             thought.arrow_depth = info.depth.or(thought.last_depth);
                         } else {
                             thought.clear_arrow();
+                        }
+                    }
+                    // 评估曲线：只记录前台搜索首选着（multipv 1 或缺省）的评分，
+                    // 统一换算为红方视角，按 ply 保存最新值。
+                    if !pondering
+                        && info.multipv.unwrap_or(1) == 1
+                        && self.board_position.side_to_move() == side
+                    {
+                        let ply = self.last_moves.len() as u32 + 1;
+                        if let Some(score) = info.score.as_deref() {
+                            if let Some(mut point) = crate::events::EvaluationPoint::from_score(
+                                score, side, ply, info.depth,
+                            ) {
+                                if let Some(best) = info.pv.first() {
+                                    point.best_move = Some(best.clone());
+                                    point.best_notation = pv_notation.first().cloned();
+                                }
+                                self.evaluation_points.insert(ply, point);
+                            }
                         }
                     }
                 }
@@ -1367,6 +1462,24 @@ impl GuiApp {
                 });
                 // 立即累计本盘导出的棋谱，界面“已导出 N 份”与任务存档保持同步。
                 self.records.extend(record_paths);
+                if !self.evaluation_points.is_empty() {
+                    self.last_evaluations = self.evaluation_points.values().cloned().collect();
+                }
+                let red_id = self
+                    .current_red
+                    .as_ref()
+                    .map(|e| e.id.clone())
+                    .unwrap_or_default();
+                let black_id = self
+                    .current_black
+                    .as_ref()
+                    .map(|e| e.id.clone())
+                    .unwrap_or_default();
+                self.game_results.push(GameRecord {
+                    red_id,
+                    black_id,
+                    result,
+                });
                 self.refresh_archive_records();
                 self.save_session_now();
             }
@@ -1378,6 +1491,7 @@ impl GuiApp {
                 red_wins,
                 black_wins,
                 scoreboard,
+                stats,
             } => {
                 self.finished_games = finished_games;
                 self.total_games = total_games;
@@ -1386,7 +1500,41 @@ impl GuiApp {
                 self.red_wins = red_wins;
                 self.black_wins = black_wins;
                 self.scoreboard = scoreboard;
+                if let Some(stats) = stats {
+                    self.match_stats = Some(stats);
+                }
                 self.mark_session_dirty();
+            }
+            MatchEvent::EngineDiagnostic {
+                game,
+                side,
+                name,
+                log_path,
+                crash_path,
+                summary,
+                tail,
+            } => {
+                if let Some(crash) = &crash_path {
+                    self.set_notice(
+                        format!(
+                            "{}判负/异常：{}。日志：{}；崩溃报告：{}",
+                            name, summary, log_path, crash
+                        ),
+                        true,
+                    );
+                }
+                self.engine_diagnostics.push(EngineDiagnosticView {
+                    game,
+                    side,
+                    name,
+                    log_path,
+                    crash_path,
+                    summary,
+                    tail,
+                });
+                if self.engine_diagnostics.len() > 24 {
+                    self.engine_diagnostics.remove(0);
+                }
             }
             MatchEvent::Log { level, message } => {
                 if level == "error" {
@@ -1411,6 +1559,7 @@ impl GuiApp {
                 records,
                 scoreboard,
                 elapsed_ms,
+                stats,
                 ..
             } => {
                 self.saw_match_end = true;
@@ -1421,6 +1570,9 @@ impl GuiApp {
                 self.black_wins = black_wins;
                 self.records = records;
                 self.scoreboard = scoreboard;
+                if let Some(stats) = stats {
+                    self.match_stats = Some(stats);
+                }
                 self.elapsed_ms = elapsed_ms;
                 self.pause_requested_ui = false;
                 self.clock_anchor = None;
@@ -1461,7 +1613,45 @@ impl GuiApp {
     }
 
     fn poll_workers(&mut self, ctx: &egui::Context) {
+        // 批量取事件：高速引擎一帧内可能产生数百条 info。连续到达的 Thinking
+        // 只需把同一引擎的最后一条交给 UI（最后一条包含最新深度/评分/箭头），
+        // 其余事件（MovePlayed/GameEnd/MatchEnd 等）按原顺序完整处理。
+        let mut messages: Vec<WorkerMsg> = Vec::new();
         while let Ok(message) = self.worker_rx.try_recv() {
+            messages.push(message);
+        }
+        let thinking_key = |message: &WorkerMsg| -> Option<(u64, Color)> {
+            if let WorkerMsg::RunnerEvent {
+                run_id,
+                event: MatchEvent::Thinking { side, .. },
+            } = message
+            {
+                Some((*run_id, *side))
+            } else {
+                None
+            }
+        };
+        let mut skip: HashSet<usize> = HashSet::new();
+        for index in 0..messages.len() {
+            let Some((run_id, side)) = thinking_key(&messages[index]) else {
+                continue;
+            };
+            for later in (index + 1)..messages.len() {
+                match thinking_key(&messages[later]) {
+                    Some((later_run, later_side)) => {
+                        if later_run == run_id && later_side == side {
+                            skip.insert(index);
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+        for (index, message) in messages.into_iter().enumerate() {
+            if skip.contains(&index) {
+                continue;
+            }
             match message {
                 WorkerMsg::ProbeResult { engine_id, result } => {
                     self.handle_probe_result(engine_id, result);
@@ -1758,6 +1948,9 @@ impl GuiApp {
         session.black_wins = self.black_wins;
         session.elapsed_ms = self.elapsed_ms;
         session.scoreboard = self.scoreboard.clone();
+        // 只保存与已完成盘次一致的逐盘结果，避免 GameEnd 与 Progress 之间的中间态。
+        let recorded = (self.finished_games as usize).min(self.game_results.len());
+        session.results = self.game_results[..recorded].to_vec();
         // 只有 CLI 的 Progress 事件才更新 finished_games，它与 GameEnd 之间可能有一帧的
         // “中间态”（history 已多出一行、finished_games 还没加）。存档只截取前
         // finished_games 盘，并据此派生 records，保证存档始终自洽、续赛不会重复计盘。
@@ -1849,6 +2042,13 @@ impl GuiApp {
         self.elapsed_ms = session.elapsed_ms;
         self.records = session.records.clone();
         self.scoreboard = session.scoreboard.clone();
+        self.game_results = session.results.clone();
+        self.match_stats = Some(crate::stats::compute_stats(
+            &self.scoreboard,
+            &self.game_results,
+            self.config.game.confidence,
+            &self.config.game.sprt,
+        ));
         self.history = session
             .history
             .iter()
@@ -2112,6 +2312,11 @@ impl GuiApp {
             self.history.clear();
             self.records.clear();
             self.scoreboard.clear();
+            self.match_stats = None;
+            self.game_results.clear();
+            self.engine_diagnostics.clear();
+            self.evaluation_points.clear();
+            self.last_evaluations.clear();
             self.current_game = None;
             self.current_red = None;
             self.current_black = None;
@@ -2209,8 +2414,17 @@ impl GuiApp {
 
     // ───────────────────────── 棋盘：实况同步、自由走子、摆棋编辑 ─────────────────────────
 
-    fn board_valid(&self) -> Option<XiangqiPosition> {
-        XiangqiPosition::from_fen(&self.board_position.to_fen()).ok()
+    /// 只在棋盘局面变化时重新做合法性校验，避免每帧多次生成/解析 FEN。
+    fn board_valid(&mut self) -> Option<XiangqiPosition> {
+        let fen = self.board_position.to_fen();
+        if let Some((cached_fen, cached_valid)) = &self.board_valid_cache {
+            if cached_fen == &fen {
+                return cached_valid.clone();
+            }
+        }
+        let valid = XiangqiPosition::from_fen(&fen).ok();
+        self.board_valid_cache = Some((fen, valid.clone()));
+        valid
     }
 
     fn clear_board_selection(&mut self) {
@@ -2887,6 +3101,84 @@ impl GuiApp {
         }
     }
 
+    /// 用系统默认程序打开一个已存在的本地文件（日志/崩溃诊断）。
+    fn open_file_path(&mut self, path: &Path) {
+        if !path.is_file() {
+            self.set_notice(
+                i18n::pick(
+                    format!("文件不存在：{}", path.display()),
+                    format!("File not found: {}", path.display()),
+                ),
+                true,
+            );
+            return;
+        }
+        let mut command = if cfg!(target_os = "windows") {
+            let mut command = Command::new("cmd");
+            command.args(["/C", "start", ""]);
+            command
+        } else if cfg!(target_os = "macos") {
+            Command::new("open")
+        } else {
+            Command::new("xdg-open")
+        };
+        command.arg(path);
+        hide_console(&mut command);
+        match command.spawn() {
+            Ok(_) => self.set_notice(
+                i18n::pick(
+                    format!("已打开 {}", path.display()),
+                    format!("Opened {}", path.display()),
+                ),
+                false,
+            ),
+            Err(error) => self.set_notice(
+                i18n::pick(
+                    format!("无法打开文件：{error}"),
+                    format!("Could not open the file: {error}"),
+                ),
+                true,
+            ),
+        }
+    }
+
+    /// 用系统文件管理器打开目录（不存在时先创建）。
+    fn open_directory(&mut self, path: &Path) {
+        if let Err(error) = fs::create_dir_all(path) {
+            self.set_notice(
+                i18n::pick(
+                    format!("无法创建目录 {}：{error}", path.display()),
+                    format!("Could not create {}: {error}", path.display()),
+                ),
+                true,
+            );
+            return;
+        }
+        let mut command = if cfg!(target_os = "windows") {
+            let mut command = Command::new("explorer");
+            command.arg(path);
+            command
+        } else if cfg!(target_os = "macos") {
+            let mut command = Command::new("open");
+            command.arg(path);
+            command
+        } else {
+            let mut command = Command::new("xdg-open");
+            command.arg(path);
+            command
+        };
+        hide_console(&mut command);
+        if let Err(error) = command.spawn() {
+            self.set_notice(
+                i18n::pick(
+                    format!("无法打开目录：{error}"),
+                    format!("Could not open the folder: {error}"),
+                ),
+                true,
+            );
+        }
+    }
+
     fn empty_engines(&self, ui: &mut Ui) {
         egui::Frame::new()
             .fill(theme::p().panel_alt)
@@ -3455,44 +3747,26 @@ impl GuiApp {
                         );
                     });
                 } else {
+                    // 思考流虚拟化：只绘制滚动区域内的行；最新行始终带高亮背景。
+                    let latest = thought.lines.last();
                     ScrollArea::vertical()
                         .id_salt(("thought_scroll", side.index()))
                         .stick_to_bottom(true)
                         .auto_shrink([false, false])
                         .max_height((height - 104.0).max(104.0))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            let total = thought.lines.len();
-                            for (i, line) in thought.lines.iter().enumerate() {
-                                let latest = i + 1 == total;
-                                let color = if latest {
-                                    if line.pondering {
-                                        theme::p().amber
+                        .show_rows(
+                            ui,
+                            22.0,
+                            thought.lines.len().saturating_sub(1),
+                            |ui, range| {
+                                ui.set_width(ui.available_width());
+                                for i in range {
+                                    let line = &thought.lines[i];
+                                    let color = if line.pondering {
+                                        theme::p().thought_pondering
                                     } else {
-                                        theme::p().text
-                                    }
-                                } else if line.pondering {
-                                    theme::p().thought_pondering
-                                } else {
-                                    theme::p().thought_other
-                                };
-                                if latest {
-                                    egui::Frame::new()
-                                        .fill(theme::p().panel_alt)
-                                        .corner_radius(5.0)
-                                        .inner_margin(egui::Margin::symmetric(5, 3))
-                                        .show(ui, |ui| {
-                                            ui.set_width(ui.available_width());
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&line.text)
-                                                        .font(FontId::monospace(10.8))
-                                                        .color(color),
-                                                )
-                                                .wrap(),
-                                            );
-                                        });
-                                } else {
+                                        theme::p().thought_other
+                                    };
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(&line.text)
@@ -3502,8 +3776,31 @@ impl GuiApp {
                                         .wrap(),
                                     );
                                 }
-                            }
-                        });
+                            },
+                        );
+                    // 最新一行固定在虚拟列表之后，作为高亮焦点。
+                    if let Some(line) = latest {
+                        let color = if line.pondering {
+                            theme::p().amber
+                        } else {
+                            theme::p().text
+                        };
+                        egui::Frame::new()
+                            .fill(theme::p().panel_alt)
+                            .corner_radius(5.0)
+                            .inner_margin(egui::Margin::symmetric(5, 3))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&line.text)
+                                            .font(FontId::monospace(10.8))
+                                            .color(color),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    }
                 }
             });
     }
@@ -3868,6 +4165,24 @@ impl GuiApp {
                         ))
                         .desired_width(f32::INFINITY),
                 );
+                ui.add_space(5.0);
+                ui.label(
+                    RichText::new(i18n::t("协议", "Protocol"))
+                        .size(11.5)
+                        .color(theme::p().muted),
+                );
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut form.protocol, "uci".into(), "UCI");
+                    ui.selectable_value(&mut form.protocol, "ucci".into(), "UCCI");
+                    ui.label(
+                        RichText::new(i18n::t(
+                            "UCCI 使用 ucci/ucciok 握手与 go time/opptime；不支持后台思考",
+                            "UCCI uses ucci/ucciok and go time/opptime; pondering is unavailable",
+                        ))
+                        .size(10.5)
+                        .color(theme::p().faint),
+                    );
+                });
                 if let Some(error) = &form.error {
                     ui.add_space(6.0);
                     ui.add(

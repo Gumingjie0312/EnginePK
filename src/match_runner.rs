@@ -5,18 +5,21 @@
 use crate::config::{EngineConfig, ResolvedConfig};
 use crate::engine::{
     parse_option_line, parse_search_info, BestMove, EngineInfo, EngineOption, EnginePacket,
-    PacketKind, UciEngine,
+    PacketKind, Protocol, UciEngine,
 };
+use crate::engine_log::EngineLog;
 use crate::events::{
-    GameResult, MatchEvent, MatchState, ScheduledSummary, ScoreRow, SearchInfo, TimeControlBrief,
+    EvaluationPoint, GameResult, MatchEvent, MatchState, ScheduledSummary, ScoreRow, SearchInfo,
+    TimeControlBrief,
 };
 use crate::schedule::ScheduledGame;
+use crate::stats::{self, GameRecord, MatchStats};
 use crate::variant::{
     ClockState, Color, EndReason, GameView, RecordMeta, RuleSet, Variant, Verdict,
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -131,6 +134,10 @@ pub struct MatchSummary {
     pub records: Vec<String>,
     pub scoreboard: Vec<ScoreRow>,
     pub elapsed_ms: u64,
+    pub stats: Option<MatchStats>,
+    pub sprt_stopped: bool,
+    pub sprt_decision: Option<crate::stats::SprtDecision>,
+    pub sprt_llr: Option<f64>,
 }
 
 /// 续赛状态：上一次对局任务已经完成的成绩。
@@ -154,6 +161,9 @@ pub struct ResumeState {
     pub scoreboard: Vec<ScoreRow>,
     /// 已完成盘次累计用时（毫秒）。
     pub elapsed_ms: u64,
+    /// 已完成盘次的逐盘结果，用于续赛后的逐对统计与 SPRT。
+    #[serde(default)]
+    pub results: Vec<GameRecord>,
 }
 
 impl ResumeState {
@@ -360,6 +370,10 @@ struct EngineSlot {
     ponder_capable: bool,
     ponder_enabled: bool,
     last_info: Option<SearchInfo>,
+    protocol: Protocol,
+    log: Option<EngineLog>,
+    /// 最近一次前台搜索的评估（红方视角），按 ply 保存用于评估曲线与复盘。
+    last_evaluation: Option<EvaluationPoint>,
 }
 
 struct GameSession<'a, V: Variant> {
@@ -383,6 +397,12 @@ struct GameSession<'a, V: Variant> {
     pause_requested: bool,
     paused: bool,
     stop_announced: bool,
+    /// 本局每步的评估（红方视角），写入棋谱 JSON 用于复盘。
+    evaluations: BTreeMap<u32, EvaluationPoint>,
+    /// 本局引擎日志与崩溃诊断信息。
+    diagnostics: Vec<MatchEvent>,
+    /// 已发送给诊断/日志事件的槽位，避免重复输出。
+    diagnostic_sent: [bool; 2],
 }
 
 fn find_option<'a>(options: &'a [EngineOption], name: &str) -> Option<&'a EngineOption> {
@@ -443,6 +463,9 @@ impl<'a, V: Variant> GameSession<'a, V> {
             pause_requested: false,
             paused: false,
             stop_announced: false,
+            evaluations: BTreeMap::new(),
+            diagnostics: Vec::new(),
+            diagnostic_sent: [false; 2],
         }
     }
 
@@ -489,9 +512,62 @@ impl<'a, V: Variant> GameSession<'a, V> {
 
     fn send_line(&mut self, side: Color, line: &str) -> Result<(), String> {
         match self.engines[side.index()].as_mut() {
-            Some(slot) => slot.proc.send(line),
+            Some(slot) => {
+                if let Some(log) = slot.log.as_mut() {
+                    log.record(">", line);
+                }
+                slot.proc.send(line)
+            }
             None => Err(format!("{}引擎尚未启动", side.label_zh())),
         }
+    }
+
+    /// 记录引擎原始输出到日志，并在异常退出/超时时写崩溃诊断。
+    fn log_engine(&mut self, side: Color, tag: &str, text: &str) {
+        if let Some(slot) = self.engines[side.index()].as_mut() {
+            if let Some(log) = slot.log.as_mut() {
+                log.record(tag, text);
+            }
+        }
+    }
+
+    /// 生成崩溃诊断文件与事件；`detail` 为判负/退出原因。
+    fn diagnose_crash(&mut self, side: Color, detail: &str) {
+        if self.diagnostic_sent[side.index()] {
+            return;
+        }
+        self.diagnostic_sent[side.index()] = true;
+        let Some(slot) = self.engines[side.index()].as_mut() else {
+            return;
+        };
+        let log_path = match slot.log.as_ref().map(|log| log.path().to_path_buf()) {
+            Some(path) => path,
+            None => return,
+        };
+        let tail = slot.log.as_ref().map(|log| log.tail()).unwrap_or_default();
+        let exit = slot.proc.exit_status_text();
+        let profile = &self.profiles[side.index()];
+        let crash = crate::engine_log::write_crash_report(
+            &self.config.output_dir,
+            self.game.number,
+            side.as_str(),
+            &profile.id,
+            &profile.name,
+            detail,
+            exit.as_deref(),
+            &log_path,
+            &tail,
+        )
+        .ok();
+        self.diagnostics.push(MatchEvent::EngineDiagnostic {
+            game: self.game.number,
+            side,
+            name: profile.name.clone(),
+            log_path: log_path.to_string_lossy().into_owned(),
+            crash_path: crash.map(|path| path.to_string_lossy().into_owned()),
+            summary: detail.to_string(),
+            tail,
+        });
     }
 
     /// 非阻塞处理控制输入。Pause 只设置请求，等当前搜索结束后生效。
@@ -595,13 +671,14 @@ impl<'a, V: Variant> GameSession<'a, V> {
             match self.bus.recv_for(side, slice) {
                 Ok(packet) if packet.serial == serial => match packet.kind {
                     PacketKind::Line(line) => {
+                        self.log_engine(side, "<", &line);
                         if let Some(name) = line.strip_prefix("id name ") {
                             info.name = name.trim().to_string();
                         } else if let Some(author) = line.strip_prefix("id author ") {
                             info.author = author.trim().to_string();
                         } else if let Some(option) = parse_option_line(&line) {
                             info.options.push(option);
-                        } else if line.trim() == "uciok" {
+                        } else if line.trim() == "uciok" || line.trim() == "ucciok" {
                             return Ok(());
                         }
                     }
@@ -633,12 +710,14 @@ impl<'a, V: Variant> GameSession<'a, V> {
             match self.bus.recv_for(side, slice) {
                 Ok(packet) if packet.serial == serial => match packet.kind {
                     PacketKind::Line(line) => {
+                        self.log_engine(side, "<", &line);
                         if line.trim() == "readyok" {
                             return Ok(());
                         }
                     }
                     PacketKind::Stderr(text) => {
                         if !text.trim().is_empty() {
+                            self.log_engine(side, "!", &text);
                             self.log(
                                 "debug",
                                 format!("[{} stderr] {}", self.profile_name(side), text.trim()),
@@ -685,18 +764,29 @@ impl<'a, V: Variant> GameSession<'a, V> {
         let idx = side.index();
         let profile = self.profiles[idx].clone();
         let path = PathBuf::from(&profile.path);
+        let protocol = Protocol::parse(&profile.protocol);
         let mut proc = UciEngine::spawn(side, serial, &path, &profile.args, packet_tx.clone())
             .map_err(|detail| InitFailure::Failed { side, detail })?;
         proc.name = profile.name.clone();
+        let log = EngineLog::open(
+            &self.config.output_dir,
+            self.game.number,
+            side.as_str(),
+            &profile.id,
+        )
+        .ok();
         self.engines[idx] = Some(EngineSlot {
             proc,
             info: EngineInfo::default(),
             ponder_capable: false,
             ponder_enabled: false,
             last_info: None,
+            protocol,
+            log,
+            last_evaluation: None,
         });
         let deadline = Instant::now() + Duration::from_secs(self.config.game.startup_timeout_sec);
-        self.send_line(side, "uci")
+        self.send_line(side, protocol.handshake())
             .map_err(|detail| InitFailure::Failed { side, detail })?;
         let mut info = EngineInfo::default();
         if let Err(error) = self.wait_uciok(side, serial, deadline, &mut info) {
@@ -798,8 +888,10 @@ impl<'a, V: Variant> GameSession<'a, V> {
         if let Err(error) = self.wait_readyok(side, serial, deadline) {
             return Err(self.init_error(side, error));
         }
-        self.send_line(side, "ucinewgame")
-            .map_err(|detail| InitFailure::Failed { side, detail })?;
+        if let Some(new_game) = protocol.new_game() {
+            self.send_line(side, new_game)
+                .map_err(|detail| InitFailure::Failed { side, detail })?;
+        }
         self.send_line(side, "isready")
             .map_err(|detail| InitFailure::Failed { side, detail })?;
         if let Err(error) = self.wait_readyok(side, serial, deadline) {
@@ -823,13 +915,29 @@ impl<'a, V: Variant> GameSession<'a, V> {
             ponder_supported: ponder_capable,
             ponder_enabled,
         });
+        if let Some(log) = self.engines[idx]
+            .as_ref()
+            .and_then(|slot| slot.log.as_ref())
+        {
+            let log_path = log.path().to_string_lossy().into_owned();
+            self.emit(MatchEvent::EngineDiagnostic {
+                game: self.game.number,
+                side,
+                name: profile.name.clone(),
+                log_path,
+                crash_path: None,
+                summary: format!("{} 已就绪（{}）", side.label_zh(), protocol.label()),
+                tail: Vec::new(),
+            });
+        }
         self.log(
             "info",
             format!(
-                "{}已就绪：{}（{} 个 UCI 选项，Threads={}，Hash={} MB，后台思考{}）",
+                "{}已就绪：{}（{} 个 {} 选项，Threads={}，Hash={} MB，后台思考{}）",
                 side.label_zh(),
                 profile.name,
                 info.options.len(),
+                protocol.label(),
                 profile.threads,
                 profile.hash_mb,
                 if ponder_enabled { "开启" } else { "关闭" }
@@ -860,16 +968,29 @@ impl<'a, V: Variant> GameSession<'a, V> {
         let mut moves = self.move_texts.clone();
         moves.extend(extra.iter().cloned());
         self.variant
-            .engine_position_command(self.config.game.initial_fen.as_deref(), &moves)
+            .engine_position_command(Some(self.initial_fen.as_str()), &moves)
     }
 
-    fn go_command(&self, ponder: bool) -> String {
-        ClockState {
-            remaining_ms: self.clocks,
-            increment_ms: self.config.game.increment_ms(),
-            move_time_ms: self.config.game.move_time_ms(),
+    fn go_command(&self, side: Color, ponder: bool) -> String {
+        let protocol = self.engines[side.index()]
+            .as_ref()
+            .map(|slot| slot.protocol)
+            .unwrap_or_default();
+        match protocol {
+            Protocol::Uci => ClockState {
+                remaining_ms: self.clocks,
+                increment_ms: self.config.game.increment_ms(),
+                move_time_ms: self.config.game.move_time_ms(),
+            }
+            .go_command(ponder),
+            Protocol::Ucci => protocol.go_command(
+                side,
+                self.clocks,
+                self.config.game.increment_ms(),
+                self.config.game.move_time_ms(),
+                ponder,
+            ),
         }
-        .go_command(ponder)
     }
 
     fn start_search(
@@ -881,7 +1002,7 @@ impl<'a, V: Variant> GameSession<'a, V> {
     ) -> Result<(), String> {
         let _ = serial;
         let position = self.engine_position_command(extra);
-        let go = self.go_command(ponder);
+        let go = self.go_command(side, ponder);
         self.search_modes[side.index()] = if ponder {
             SearchMode::Ponder
         } else {
@@ -907,8 +1028,15 @@ impl<'a, V: Variant> GameSession<'a, V> {
             return;
         }
         if trimmed.starts_with("info") {
-            let info = parse_search_info(trimmed);
             let idx = side.index();
+            let protocol = self.engines[idx]
+                .as_ref()
+                .map(|slot| slot.protocol)
+                .unwrap_or_default();
+            let info = match protocol {
+                Protocol::Uci => parse_search_info(trimmed),
+                Protocol::Ucci => crate::engine::parser::parse_search_info_for(trimmed, protocol),
+            };
             let pv_notation = match info.as_ref() {
                 Some(parsed) if !parsed.pv.is_empty() => {
                     // 前台搜索从当前局面演示主变；后台思考的输入局面是“当前局面
@@ -942,6 +1070,35 @@ impl<'a, V: Variant> GameSession<'a, V> {
                     slot.last_info = Some(parsed.clone());
                 }
             }
+            // 评估曲线：只记录前台搜索首选着（multipv 缺省或为 1）的评分，
+            // 统一转为红方视角；同一 ply 后到的更深/更晚评估覆盖先前的。
+            if self.search_modes[idx] == SearchMode::Active {
+                let ply = self.moves.len() as u32 + 1;
+                let current_side = self
+                    .positions
+                    .last()
+                    .map(|position| self.variant.side_to_move(position));
+                if current_side == Some(side) {
+                    if let Some(parsed) = info.as_ref() {
+                        if parsed.multipv.unwrap_or(1) == 1 {
+                            if let Some(score) = parsed.score.as_deref() {
+                                if let Some(mut point) =
+                                    EvaluationPoint::from_score(score, side, ply, parsed.depth)
+                                {
+                                    if let Some(best) = parsed.pv.first() {
+                                        point.best_move = Some(best.clone());
+                                        point.best_notation = pv_notation.first().cloned();
+                                    }
+                                    self.evaluations.insert(ply, point.clone());
+                                    if let Some(slot) = self.engines[idx].as_mut() {
+                                        slot.last_evaluation = Some(point);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let pondering = self.search_modes[idx] != SearchMode::Active;
             self.emit(MatchEvent::Thinking {
                 game: self.game.number,
@@ -955,7 +1112,7 @@ impl<'a, V: Variant> GameSession<'a, V> {
                 pv_notation,
                 info,
             });
-        } else if trimmed != "readyok" && trimmed != "uciok" {
+        } else if trimmed != "readyok" && trimmed != "uciok" && trimmed != "ucciok" {
             self.log(
                 "debug",
                 format!("[{}] {}", self.profile_name(side), trimmed),
@@ -975,6 +1132,7 @@ impl<'a, V: Variant> GameSession<'a, V> {
             }
             PacketKind::Stderr(text) => {
                 if !text.trim().is_empty() {
+                    self.log_engine(packet.side, "!", &text);
                     self.log(
                         "debug",
                         format!(
@@ -1067,6 +1225,7 @@ impl<'a, V: Variant> GameSession<'a, V> {
                         PacketKind::Closed => return Err(WaitError::Closed(side)),
                         PacketKind::Stderr(text) => {
                             if !text.trim().is_empty() {
+                                self.log_engine(side, "!", &text);
                                 self.log(
                                     "debug",
                                     format!("[{} stderr] {}", self.profile_name(side), text.trim()),
@@ -1156,6 +1315,18 @@ impl<'a, V: Variant> GameSession<'a, V> {
         reason: EndReason,
         detail: String,
     ) -> GameOutcome {
+        if matches!(
+            reason,
+            EndReason::TimeForfeit | EndReason::EngineError | EndReason::IllegalMove
+        ) {
+            // 超时/异常/非法着时，为责任方写出日志与崩溃诊断。
+            let loser = match result {
+                GameResult::RedWin => Color::Black,
+                GameResult::BlackWin => Color::Red,
+                GameResult::Draw => Color::Red,
+            };
+            self.diagnose_crash(loser, &detail);
+        }
         let (record_paths, record_dir) =
             if result == GameResult::Draw && !self.config.game.record_draws {
                 (Vec::new(), None)
@@ -1174,6 +1345,9 @@ impl<'a, V: Variant> GameSession<'a, V> {
             record_dir,
             remaining_ms: self.clocks,
         });
+        for diagnostic in std::mem::take(&mut self.diagnostics) {
+            self.emit(diagnostic);
+        }
         GameOutcome {
             result: Some(result),
             record_paths,
@@ -1312,6 +1486,7 @@ impl<'a, V: Variant> GameSession<'a, V> {
             red_time_ms: self.clocks[0],
             black_time_ms: self.clocks[1],
             event_software: format!("{SOFTWARE_NAME} {SOFTWARE_VERSION} · enginepk"),
+            evaluations: self.evaluations.values().cloned().collect(),
         };
         let mut written = Vec::new();
         for format in &self.config.game.record_formats {
@@ -1766,11 +1941,24 @@ pub fn run_match_with_resume<V: Variant>(
             ));
         }
     }
-    let initial_position = match config.game.initial_fen.as_deref() {
+    // 开局库/随机开局的路径与配置必须在真正开始前检查，避免下到一半才失败。
+    config.game.opening.validate()?;
+    let base_position = match config.game.initial_fen.as_deref() {
         Some(fen) => variant.parse_fen(fen)?,
         None => variant.initial_position(),
     };
-    let initial_fen = variant.position_fen(&initial_position);
+    let base_fen = variant.position_fen(&base_position);
+    if config.game.opening.mode == crate::opening::OpeningMode::Book {
+        if let Some(raw) = config.game.opening.book_path.as_deref() {
+            let path = Path::new(raw.trim());
+            let resolved = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                config.base_dir.join(path)
+            };
+            crate::opening::load_book(&resolved)?;
+        }
+    }
     let started = Instant::now();
     let schedule_summary: Vec<ScheduledSummary> = schedule
         .iter()
@@ -1813,6 +2001,7 @@ pub fn run_match_with_resume<V: Variant>(
     );
 
     let mut scorebook = ScoreBook::new(&selected_engines);
+    let mut game_results: Vec<GameRecord> = Vec::new();
     let mut summary = MatchSummary {
         total_games,
         ..Default::default()
@@ -1829,9 +2018,13 @@ pub fn run_match_with_resume<V: Variant>(
         summary.records = state.records.clone();
         summary.elapsed_ms = state.elapsed_ms;
         scorebook.restore(&state.scoreboard);
+        game_results = state.results.clone();
     }
     let base_elapsed_ms = summary.elapsed_ms;
     let mut aborted = false;
+    let mut stop_reason = "stop";
+    let confidence = config.game.confidence;
+    let sprt_config = config.game.sprt.clone();
 
     for game in &schedule {
         if game.number <= skip_games {
@@ -1849,6 +2042,35 @@ pub fn run_match_with_resume<V: Variant>(
         }
         let red = config.engine(&game.red_id).expect("schedule 已校验");
         let black = config.engine(&game.black_id).expect("schedule 已校验");
+        let (game_fen, opening_label) = match crate::opening::prepare_opening(
+            &config.game.opening,
+            &config.base_dir,
+            &base_fen,
+            game.number,
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                aborted = true;
+                stop_reason = "opening";
+                let _ = event_tx.send(MatchEvent::Error {
+                    message: format!("无法准备第 {} 盘开局：{error}", game.number),
+                    fatal: true,
+                });
+                break;
+            }
+        };
+        let game_position = match variant.parse_fen(&game_fen) {
+            Ok(position) => position,
+            Err(error) => {
+                aborted = true;
+                stop_reason = "opening";
+                let _ = event_tx.send(MatchEvent::Error {
+                    message: format!("第 {} 盘开局局面无效：{error}", game.number),
+                    fatal: true,
+                });
+                break;
+            }
+        };
         let _ = event_tx.send(MatchEvent::GameStart {
             game: game.number,
             total_games,
@@ -1856,7 +2078,8 @@ pub fn run_match_with_resume<V: Variant>(
             red: red.brief(),
             black: black.brief(),
             rule: config.game.rule,
-            initial_fen: initial_fen.clone(),
+            initial_fen: game_fen.clone(),
+            opening: opening_label,
             time_control,
         });
         let outcome = play_one_game(
@@ -1865,8 +2088,8 @@ pub fn run_match_with_resume<V: Variant>(
             game,
             &event_tx,
             &control_rx,
-            initial_position.clone(),
-            initial_fen.clone(),
+            game_position,
+            game_fen,
         );
         if outcome.aborted {
             aborted = true;
@@ -1879,7 +2102,14 @@ pub fn run_match_with_resume<V: Variant>(
             summary.red_wins += u32::from(result == GameResult::RedWin);
             summary.black_wins += u32::from(result == GameResult::BlackWin);
             scorebook.record(game, result);
+            game_results.push(GameRecord {
+                red_id: game.red_id.clone(),
+                black_id: game.black_id.clone(),
+                result,
+            });
             summary.records.extend(outcome.record_paths);
+            let stats =
+                stats::compute_stats(&scorebook.rows, &game_results, confidence, &sprt_config);
             let _ = event_tx.send(MatchEvent::Progress {
                 finished_games,
                 total_games,
@@ -1888,16 +2118,48 @@ pub fn run_match_with_resume<V: Variant>(
                 red_wins: summary.red_wins,
                 black_wins: summary.black_wins,
                 scoreboard: scorebook.rows.clone(),
+                stats: Some(stats.clone()),
             });
+            // SPRT：只对恰好两个引擎生效，达到上/下界时提前结束整场。
+            if let Some(sprt) = stats.sprt.as_ref() {
+                if sprt.enabled && sprt.decision != crate::stats::SprtDecision::Continue {
+                    summary.sprt_decision = Some(sprt.decision);
+                    summary.sprt_llr = Some(sprt.llr);
+                    stop_reason = "sprt";
+                    break;
+                }
+            }
         }
     }
 
     summary.finished_games = finished_games;
     summary.aborted = aborted;
+    summary.sprt_stopped = stop_reason == "sprt";
     summary.scoreboard = scorebook.rows;
+    summary.stats = Some(stats::compute_stats(
+        &summary.scoreboard,
+        &game_results,
+        confidence,
+        &sprt_config,
+    ));
     summary.elapsed_ms =
         base_elapsed_ms.saturating_add(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
-    if aborted {
+    if stop_reason == "sprt" {
+        let _ = event_tx.send(MatchEvent::Status {
+            state: MatchState::Finished,
+            game: None,
+            finished_games,
+            total_games,
+            message: format!(
+                "SPRT 已得出结论（{}），在第 {} 盘提前结束",
+                summary
+                    .sprt_decision
+                    .map(|d| d.label_zh())
+                    .unwrap_or("停止"),
+                finished_games
+            ),
+        });
+    } else if aborted {
         let _ = event_tx.send(MatchEvent::Status {
             state: MatchState::Stopping,
             game: None,
@@ -1928,6 +2190,7 @@ pub fn run_match_with_resume<V: Variant>(
         records: summary.records.clone(),
         scoreboard: summary.scoreboard.clone(),
         elapsed_ms: summary.elapsed_ms,
+        stats: summary.stats.clone(),
     });
     Ok(summary)
 }

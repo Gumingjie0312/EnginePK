@@ -393,6 +393,9 @@ pub struct RecordMeta {
     pub red_time_ms: u64,
     pub black_time_ms: u64,
     pub event_software: String,
+    /// 每步的前台搜索评估（红方视角），用于评估曲线与复盘；无评估时为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evaluations: Vec<crate::events::EvaluationPoint>,
 }
 
 /// 一个棋种需要向通用对战层提供的全部能力。

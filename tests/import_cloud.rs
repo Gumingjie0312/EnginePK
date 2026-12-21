@@ -86,6 +86,7 @@ fn json_and_txt_exports_roundtrip_through_importer() {
         red_time_ms: 9000,
         black_time_ms: 10000,
         event_software: "机斗 test".into(),
+        evaluations: Vec::new(),
     };
     let view = || GameView {
         initial: &initial,

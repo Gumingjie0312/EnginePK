@@ -1,5 +1,6 @@
 //! CLI 与窗口之间的 JSONL 事件契约。窗口只读取这些事件，不直接接触棋规/引擎。
 
+use crate::stats::MatchStats;
 use crate::variant::{Color, EndReason, RuleSet};
 use serde::{Deserialize, Serialize};
 
@@ -108,6 +109,74 @@ pub struct ScoreRow {
     pub black_games: u32,
 }
 
+/// 一步棋的引擎评估（用于评估曲线与复盘）。`cp` / `mate` 均以红方视角为正；
+/// `mate` 为正表示红方胜，为负表示黑方胜；`cp` 与 `mate` 至少一个存在。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvaluationPoint {
+    pub ply: u32,
+    pub side: Color,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cp: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mate: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_move: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_notation: Option<String>,
+}
+
+impl EvaluationPoint {
+    /// 把 `cp N` / `mate N` 字符串（行棋方视角）转为红方视角。
+    pub fn from_score(score: &str, side: Color, ply: u32, depth: Option<u32>) -> Option<Self> {
+        let mut parts = score.split_whitespace();
+        let kind = parts.next()?;
+        let value: i32 = parts.next()?.parse().ok()?;
+        let sign = if side == Color::Red { 1 } else { -1 };
+        let mut point = Self {
+            ply,
+            side,
+            cp: None,
+            mate: None,
+            depth,
+            best_move: None,
+            best_notation: None,
+        };
+        match kind {
+            "cp" => point.cp = Some(value.saturating_mul(sign)),
+            "mate" => point.mate = Some(value.saturating_mul(sign)),
+            _ => return None,
+        }
+        Some(point)
+    }
+
+    /// 转为绘图用的连续分数（单位近似 centipawn）：杀棋映射到 ±(1000 + 余步)。
+    pub fn plot_value(&self) -> f64 {
+        if let Some(cp) = self.cp {
+            return (cp as f64).clamp(-1000.0, 1000.0);
+        }
+        if let Some(mate) = self.mate {
+            let steps = mate.unsigned_abs().min(60) as f64;
+            let sign = if mate >= 0 { 1.0 } else { -1.0 };
+            return sign * (1000.0 + 60.0 - steps);
+        }
+        0.0
+    }
+
+    /// 人类可读的评估：`+1.25` / `-0.30` / `红胜(3步)` / `黑胜(5步)`。
+    pub fn display(&self) -> String {
+        if let Some(mate) = self.mate {
+            if mate > 0 {
+                return format!("红胜（{mate} 步）");
+            }
+            return format!("黑胜（{} 步）", mate.abs());
+        }
+        let cp = self.cp.unwrap_or(0);
+        format!("{:+.2}", cp as f64 / 100.0)
+    }
+}
+
 /// 一条 stdout JSONL 事件。字段名稳定，窗口 `enginepk-gui` 直接反序列化此枚举。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -138,6 +207,8 @@ pub enum MatchEvent {
         black: EngineBrief,
         rule: RuleSet,
         initial_fen: String,
+        #[serde(default)]
+        opening: Option<String>,
         time_control: TimeControlBrief,
     },
     EngineReady {
@@ -213,6 +284,8 @@ pub enum MatchEvent {
         red_wins: u32,
         black_wins: u32,
         scoreboard: Vec<ScoreRow>,
+        #[serde(default)]
+        stats: Option<MatchStats>,
     },
     Log {
         level: String,
@@ -229,6 +302,21 @@ pub enum MatchEvent {
         records: Vec<String>,
         scoreboard: Vec<ScoreRow>,
         elapsed_ms: u64,
+        #[serde(default)]
+        stats: Option<MatchStats>,
+    },
+    /// 引擎日志文件位置及崩溃诊断（若发生）。
+    EngineDiagnostic {
+        game: u32,
+        side: Color,
+        name: String,
+        log_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crash_path: Option<String>,
+        #[serde(default)]
+        summary: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tail: Vec<String>,
     },
     Error {
         message: String,

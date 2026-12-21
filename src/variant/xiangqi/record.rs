@@ -193,6 +193,7 @@ pub fn render_json(
         },
         "software": meta.event_software,
         "move_count": moves.len(),
+        "evaluations": meta.evaluations,
         "moves": move_rows,
     });
     let mut text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string());

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to create (for example v1.0.0)'
+        description: 'Release tag to create (for example v1.1.0)'
         required: true
-        default: 'v1.0.0'
+        default: 'v1.1.0'
         type: string
 
 permissions:
@@ -23,8 +23,26 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  meta:
+    name: Read version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read Cargo.toml version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "EnginePK release version: $version"
+
   build:
     name: Build ${{ matrix.name }}
+    needs: meta
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -34,32 +52,32 @@ jobs:
             os: windows-latest
             target: x86_64-pc-windows-msvc
             suffix: .exe
-            archive: enginepk-1.0.0-windows-x64.zip
+            archive_ext: zip
           - name: windows-arm64
             os: windows-11-arm
             target: aarch64-pc-windows-msvc
             suffix: .exe
-            archive: enginepk-1.0.0-windows-arm64.zip
+            archive_ext: zip
           - name: linux-x64
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             suffix: ''
-            archive: enginepk-1.0.0-linux-x64.tar.gz
+            archive_ext: tar.gz
           - name: linux-arm64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             suffix: ''
-            archive: enginepk-1.0.0-linux-arm64.tar.gz
+            archive_ext: tar.gz
           - name: macos-arm64
             os: macos-latest
             target: aarch64-apple-darwin
             suffix: ''
-            archive: enginepk-1.0.0-macos-arm64.tar.gz
+            archive_ext: tar.gz
           - name: macos-x64
             os: macos-latest
             target: x86_64-apple-darwin
             suffix: ''
-            archive: enginepk-1.0.0-macos-x64.tar.gz
+            archive_ext: tar.gz
 
     steps:
       - name: Check out source
@@ -76,12 +94,12 @@ jobs:
           workspaces: ". -> target"
           key: ${{ matrix.target }}
 
-      - name: Install Linux window dependencies
+      - name: Install Linux build and packaging tools
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config \
+            build-essential pkg-config rpm \
             libgl1-mesa-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev \
             libxkbcommon-dev libwayland-dev libfontconfig1-dev fonts-noto-cjk
 
@@ -97,34 +115,51 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           SUFFIX: ${{ matrix.suffix }}
-          ARCHIVE: ${{ matrix.archive }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
           NAME: ${{ matrix.name }}
+          VERSION: ${{ needs.meta.outputs.version }}
         run: |
           set -euo pipefail
           stage="stage/${NAME}"
-          mkdir -p "$stage"
+          rm -rf "$stage" release-out
+          mkdir -p "$stage" release-out
           cp "target/${TARGET}/release/enginepk${SUFFIX}" "$stage/"
           cp "target/${TARGET}/release/enginepk-gui${SUFFIX}" "$stage/"
           cp README.md README.en.md LICENSE THIRD_PARTY_NOTICES.md config.json "$stage/"
           cp -R assets docs samples "$stage/"
-          if [[ "$ARCHIVE" == *.zip ]]; then
-            (cd "$stage" && 7z a -tzip "../../${ARCHIVE}" . >/dev/null)
+          archive="enginepk-${VERSION}-${NAME}.${ARCHIVE_EXT}"
+          if [[ "$ARCHIVE_EXT" == "zip" ]]; then
+            (cd "$stage" && 7z a -tzip "../../release-out/${archive}" . >/dev/null)
           else
-            tar -czf "$ARCHIVE" -C "$stage" .
+            tar -czf "release-out/${archive}" -C "$stage" .
           fi
-          ls -lh "$ARCHIVE"
+          ls -lh "release-out/${archive}"
 
-      - name: Upload release archive
+      - name: Build Linux .deb and .rpm packages
+        if: runner.os == 'Linux'
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          NAME: ${{ matrix.name }}
+        run: bash scripts/package-linux.sh "$VERSION" "$NAME" "stage/${NAME}" release-out
+
+      - name: Build macOS .app inside a .dmg
+        if: runner.os == 'macOS'
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          NAME: ${{ matrix.name }}
+        run: bash scripts/package-macos.sh "$VERSION" "$NAME" "stage/${NAME}" release-out
+
+      - name: Upload release assets
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
-          path: ${{ matrix.archive }}
+          path: release-out/*
           if-no-files-found: error
           retention-days: 7
 
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [meta, build]
     if: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     permissions:
@@ -137,6 +172,16 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      - name: Generate SHA-256 checksums
+        shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd artifacts
+          sha256sum -- * > "SHA256SUMS-${VERSION}.txt"
+          cat "SHA256SUMS-${VERSION}.txt"
+
       - name: Create GitHub Release and upload assets
         uses: softprops/action-gh-release@v2
         with:
@@ -145,36 +190,45 @@ jobs:
           prerelease: false
           generate_release_notes: true
           body: |
-            ## EnginePK 1.0.0
+            ## EnginePK ${{ needs.meta.outputs.version }}
 
-            EnginePK（机斗）**1.0.0 正式版**：原生窗口 + 独立 CLI 的中国象棋 UCI 引擎对战器。
+            EnginePK（机斗）**${{ needs.meta.outputs.version }}**：原生窗口 + 独立 CLI 的中国象棋 UCI / UCCI 引擎对战器。
 
-            ### 1.0.0 新增
+            ### ${{ needs.meta.outputs.version }} 新增
 
-            - **棋盘引擎思考箭头**：对局中前台引擎的 `info ... pv` 主变第一选实时画在棋盘上——玉色半透明箭头（圆尾、宽箭头、描边阴影），适配墨玉/夜蓝/朱砂/宣纸四主题；棋盘标题同步显示“思考箭头：中文着法 · 深度 N”。只采用 `multipv 1`，绘制前校验仍是当前行棋方合法着法；后台思考的预测局面不误画，走子/暂停/停止/终局后立即清除旧箭头。
-            - **品牌图标全链路接入**：构建时直接嵌入 `assets/icon.png` 原图，窗口/任务栏图标、顶栏标志与“关于与更新”都使用同一份真实 PNG；多尺寸 `assets/icon.ico` 作为 Windows 可执行文件资源嵌入，资源管理器与快捷方式也显示品牌图标。
-            - 包含 0.3.0 的全部功能：版本显示与检查更新（GUI + `enginepk check-update`），以及 0.2.0 的引擎显示名称、续赛 `--resume`、棋谱预览、完整对局记录、棋谱目录修复、七套简化棋规、多语言界面、四主题、续下上次对局等。
+            - **批量测试统计**：每引擎/逐对交手的 Elo 差、置信区间、误差半宽与胜率优势概率 LOS；支持 **SPRT 提前停止**（ELO0/ELO1/α/β 可配，恰好两个引擎时达到边界自动结束整场）。
+            - **开局库 / 随机开局**：支持每行 FEN 或 `moves h2e2 h9g7 ...` 的开局库文件，以及可复现的随机 N 半回合开局；按盘号确定性抽取，续赛保持一致。
+            - **UCCI 协议支持**：探测与对战同时支持 `uci/uciok` 和 `ucci/ucciok`，UCCI 使用 `go time/opptime/increment`，解析无 `cp` 关键字的整数评分；后台思考自动跳过。
+            - **评估曲线与复盘**：记录每步前台首选着评估（红方视角），JSON 棋谱保存 `evaluations`；预览窗口绘制评估曲线，可悬停查看评分/最佳着法，并一键跳到最大转折点。
+            - **引擎日志与崩溃诊断**：每盘每个引擎的原始通信写入 `records/logs/`；超时、崩溃或非法着时生成 `records/logs/crashes/` 诊断报告，含退出状态、原因和最后 60 行输出，界面可直接打开。
+            - **性能优化**：局面合法性按 FEN 缓存、思考流虚拟化、每帧合并连续 `Thinking` 事件，减少高 NPS 引擎下的界面卡顿。
+            - **安装包**：除 Windows zip、Linux/macOS tar.gz 外，新增 Linux `.deb`、`.rpm` 与 macOS `.dmg`，并附 `SHA256SUMS`。
+            - 包含 1.0.0 的全部功能：棋盘引擎思考箭头、真实图标全链路、版本显示与检查更新、续赛、棋谱预览、七套简化棋规、四主题、多语言等。
 
             ### 下载 / Downloads
 
             | 平台 | 架构 | 文件 |
             |---|---|---|
-            | Windows | x64 | `enginepk-1.0.0-windows-x64.zip` |
-            | Windows | ARM64 | `enginepk-1.0.0-windows-arm64.zip` |
-            | Linux | x64 | `enginepk-1.0.0-linux-x64.tar.gz` |
-            | Linux | ARM64 | `enginepk-1.0.0-linux-arm64.tar.gz` |
-            | macOS | Apple Silicon | `enginepk-1.0.0-macos-arm64.tar.gz` |
-            | macOS | Intel | `enginepk-1.0.0-macos-x64.tar.gz` |
+            | Windows | x64 | `enginepk-${{ needs.meta.outputs.version }}-windows-x64.zip` |
+            | Windows | ARM64 | `enginepk-${{ needs.meta.outputs.version }}-windows-arm64.zip` |
+            | Linux | x64 | `enginepk-${{ needs.meta.outputs.version }}-linux-x64.tar.gz` · `enginepk_${{ needs.meta.outputs.version }}_amd64.deb` · `enginepk-${{ needs.meta.outputs.version }}-1.x86_64.rpm` |
+            | Linux | ARM64 | `enginepk-${{ needs.meta.outputs.version }}-linux-arm64.tar.gz` · `enginepk_${{ needs.meta.outputs.version }}_arm64.deb` · `enginepk-${{ needs.meta.outputs.version }}-1.aarch64.rpm` |
+            | macOS | Apple Silicon | `enginepk-${{ needs.meta.outputs.version }}-macos-arm64.tar.gz` · `enginepk-${{ needs.meta.outputs.version }}-macos-arm64.dmg` |
+            | macOS | Intel | `enginepk-${{ needs.meta.outputs.version }}-macos-x64.tar.gz` · `enginepk-${{ needs.meta.outputs.version }}-macos-x64.dmg` |
+            | 校验 / Checksums | — | `SHA256SUMS-${{ needs.meta.outputs.version }}.txt` |
 
-            ### 使用 / Usage
+            ### 安装 / Install
 
-            - Windows：解压后运行 `enginepk-gui.exe`；CLI 为 `enginepk.exe`，两者需在同一目录。
-            - Linux/macOS：解压后运行 `enginepk-gui` 或 `enginepk`（需可用的 OpenGL 及窗口库；Linux 阻止睡眠需 `systemd-inhibit`）。
-            - Read `README.md`（中文）or `README.en.md` (English) for setup, CLI options and detailed feature notes. See `CHANGELOG.md` and `docs/TEST_REPORT.md`.
+            - **Windows**：解压 zip 后运行 `enginepk-gui.exe`；CLI 为同目录 `enginepk.exe`。
+            - **Linux（.deb）**：`sudo apt install ./enginepk_${{ needs.meta.outputs.version }}_amd64.deb`（或 `dpkg -i`）。
+            - **Linux（.rpm）**：`sudo dnf install ./enginepk-${{ needs.meta.outputs.version }}-1.x86_64.rpm`（或 `rpm -i`）。
+            - **macOS（.dmg）**：打开 dmg，把 `EnginePK.app` 拖入 Applications；首次启动会把默认配置写到 `~/Library/Application Support/EnginePK/config.json`。CLI 位于 `EnginePK.app/Contents/MacOS/enginepk`。
+            - **通用 tar.gz**：解压后运行 `enginepk-gui` / `enginepk`（Linux 需 OpenGL 与窗口库，阻止睡眠需 `systemd-inhibit`）。
+            - 详见 `README.md`（中文）/ `README.en.md`（English）、`CHANGELOG.md` 与 `docs/TEST_REPORT.md`。
 
             ### 说明 / Notes
 
             - 棋规是确定性的简化实现，并非官方完整裁判器；详见 `docs/RULES.md`。
-            - Linux 包在 Ubuntu 上构建：x64 需要 glibc 2.35+，ARM64 需要 glibc 2.39+。macOS Intel 包在 Apple Silicon runner 上交叉编译。
-            - 引擎、NNUE 权重和许可证均由用户自行提供；本项目为 MIT License。
+            - 统计为近似方法：Elo 置信区间使用每盘得分方差的正态近似；SPRT 使用固定观测和棋率的三项分布近似，仅适用于恰好两个引擎。
+            - 引擎、NNUE 权重与许可证均由用户自行提供；本项目不内置任何引擎，采用 MIT License。
           files: artifacts/*

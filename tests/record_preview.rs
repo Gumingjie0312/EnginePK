@@ -78,6 +78,7 @@ impl SampleRecord {
             red_time_ms: 28_000,
             black_time_ms: 25_000,
             event_software: "EnginePK test".into(),
+            evaluations: Vec::new(),
         };
         Self {
             meta,

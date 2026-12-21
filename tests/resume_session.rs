@@ -168,6 +168,7 @@ fn resume_runs_only_remaining_games_and_carries_cumulative_stats() {
         records: first_records.clone(),
         scoreboard: scoreboard.clone(),
         elapsed_ms: 4321,
+        results: Vec::new(),
     };
     resume.validate(4).unwrap();
 
@@ -246,10 +247,14 @@ fn resume_runs_only_remaining_games_and_carries_cumulative_stats() {
             "新棋谱应写入续赛任务自己的目录：{record}"
         );
     }
+    let logs_dir = resumed_dir.join("records").join("logs");
+    let record_files = files_under(&resumed_dir.join("records"))
+        .into_iter()
+        .filter(|path| !path.starts_with(&logs_dir))
+        .count();
     assert_eq!(
-        files_under(&resumed_dir.join("records")).len(),
-        9,
-        "只新写出剩余 3 盘 × 3 种格式"
+        record_files, 9,
+        "只新写出剩余 3 盘 × 3 种格式（引擎日志另存于 records/logs）"
     );
     let _ = fs::remove_dir_all(dir);
 }

@@ -1,5 +1,20 @@
 # 更新日志 / Changelog
 
+## 1.1.0 — 2026-12-21
+
+批量测试能力、UCCI、复盘与安装包更新。
+
+### 新增
+
+- **批量测试统计与 SPRT**：每引擎 Elo 差（相对 50%）、置信区间、误差半宽、LOS 与逐对交手 Elo；SPRT 支持 ELO0 / ELO1 / α / β 与提前结束（恰好两个引擎），`Progress` / `MatchEnd` 事件带 `stats`，续赛保存逐盘 `results` 保持统计连续。
+- **开局库与随机开局**：`GameConfig.opening` 支持 `book`（每行 FEN 或 `moves ...`）与 `random`（随机 N 个合法半回合）；按盘号确定性抽取，续赛一致；`GameStart.opening` 报告开局标签；新增 `samples/sample_openings.txt`。
+- **UCCI 协议**：新增 `engine::protocol::Protocol`；探测与对战支持 `ucci/ucciok`、`go time/opptime/increment`、无 `cp` 的整数评分；UCCI 自动关闭后台思考；`probe --protocol ucci`；添加引擎窗口可选协议、`mock-uci` 可模拟 UCCI。
+- **评估曲线与复盘**：新增 `EvaluationPoint`（红方视角 `cp/mate/depth/best_move`）；JSON 棋谱保存 `evaluations` 并可导入回读；GUI 统计面板实时绘图、预览窗口显示评估曲线并可跳转最大转折点。
+- **引擎日志与崩溃诊断**：每盘每个引擎写 `records/logs/*.log`（发送/接收/stderr）；超时、崩溃或非法着时写 `records/logs/crashes/*_crash.txt`（原因、退出状态、最后 60 行输出）；新增 `EngineDiagnostic` 事件与 GUI “引擎日志与诊断”模块。
+- **性能**：棋盘合法性按 FEN 缓存；思考流用 `ScrollArea::show_rows` 虚拟化；`poll_workers` 合并连续 `Thinking` 事件。
+- **安装包与发布**：release 工作流版本从 `Cargo.toml` 自动读取；新增 Linux `.deb`（`dpkg-deb`）、`.rpm`（`rpmbuild`）与 macOS `.dmg`（`EnginePK.app` + `hdiutil`），继续提供 Windows zip 与 Linux/macOS tar.gz，并生成 `SHA256SUMS-<version>.txt`；CI 增加 clippy。
+- **测试**：单元测试 + 集成测试共 **84 项通过、2 项联网忽略**；覆盖 UCCI 探测/整盘、随机/开局库、SPRT 提前结束、评估 JSON 回读、崩溃日志、续赛统计等。
+
 ## 1.0.0 — 2026-12-21
 
 ### 新增

@@ -147,6 +147,14 @@ impl UciEngine {
             .map_err(|e| format!("向引擎 {} 写入 '{line}' 失败：{e}", self.name))
     }
 
+    /// 进程若已退出，返回可读的退出状态文本（用于崩溃诊断）。
+    pub fn exit_status_text(&mut self) -> Option<String> {
+        match self.child.try_wait() {
+            Ok(Some(status)) => Some(status.to_string()),
+            _ => None,
+        }
+    }
+
     /// 尝试优雅退出；引擎卡死时在超时后强制结束，不让 UI/CLI 挂住。
     pub fn shutdown(&mut self) {
         let _ = self.stdin.write_all(b"quit\n");

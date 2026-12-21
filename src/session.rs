@@ -8,6 +8,7 @@
 use crate::config::{AppConfig, GameConfig};
 use crate::events::{EngineBrief, GameResult, ScoreRow};
 use crate::match_runner::ResumeState;
+use crate::stats::GameRecord;
 use crate::variant::Color;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -122,6 +123,9 @@ pub struct MatchSession {
     pub scoreboard: Vec<ScoreRow>,
     pub history: Vec<SessionGameRow>,
     pub current_game: Option<SessionCurrentGame>,
+    /// 已完成盘次的逐盘结果（用于逐对统计与 SPRT）。
+    #[serde(default)]
+    pub results: Vec<GameRecord>,
     /// 最后一次保存时间（本地时间字符串，仅用于展示）。
     pub saved_at: String,
 }
@@ -143,6 +147,7 @@ impl Default for MatchSession {
             scoreboard: Vec::new(),
             history: Vec::new(),
             current_game: None,
+            results: Vec::new(),
             saved_at: String::new(),
         }
     }
@@ -238,6 +243,7 @@ impl MatchSession {
             records: self.records.clone(),
             scoreboard: self.scoreboard.clone(),
             elapsed_ms: self.elapsed_ms,
+            results: self.results.clone(),
         }
     }
 }

@@ -34,8 +34,8 @@ fn old_minimal_config_gets_new_record_and_ui_defaults() {
     assert_eq!(config.ui.modules.len(), MODULE_IDS.len());
     assert_eq!(
         config.ui.modules.len(),
-        5,
-        "引擎管理与参数已合并，历史/云库默认在左侧"
+        7,
+        "新增统计与诊断模块；引擎管理与参数已合并，历史/云库默认在左侧"
     );
 }
 

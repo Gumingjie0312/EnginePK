@@ -1,7 +1,9 @@
 //! 可序列化配置、路径解析与校验。窗口主配置和 CLI 共用同一份 JSON 模型。
 
 use crate::engine::{EngineOption, OptionType};
+use crate::opening::OpeningConfig;
 use crate::schedule::{build_schedule, build_schedule_with_swap, ScheduledGame};
+use crate::stats::SprtConfig;
 use crate::variant::{RecordFormat, RuleSet};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -146,6 +148,15 @@ impl EngineConfig {
         }
     }
 
+    /// 小写协议名：`uci` 或 `ucci`。
+    pub fn protocol_kind(&self) -> &'static str {
+        if self.protocol.eq_ignore_ascii_case("ucci") {
+            "ucci"
+        } else {
+            "uci"
+        }
+    }
+
     /// 若该引擎探测到的 UCI 选项中有规则枚举（如皮卡鱼 `Repetition Rule`），
     /// 按当前 `rule` 选择对应值写入 `custom_options`。返回被更新的选项名。
     /// 没有匹配选项/值时保持用户原设置不变。
@@ -272,6 +283,14 @@ pub struct GameConfig {
     /// 可选的起始局面；窗口默认不设置，CLI 可用它做残局测试。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_fen: Option<String>,
+    /// 开局库 / 随机开局。
+    #[serde(default)]
+    pub opening: OpeningConfig,
+    /// SPRT 提前停止（仅在恰好两个已选引擎时生效）。
+    #[serde(default)]
+    pub sprt: SprtConfig,
+    /// 统计置信水平（0.5..=0.999，默认 0.95 即 95% 置信区间）。
+    pub confidence: f64,
 }
 
 impl Default for GameConfig {
@@ -290,6 +309,9 @@ impl Default for GameConfig {
             record_draws: true,
             record_dirs: RecordDirs::default(),
             initial_fen: None,
+            opening: OpeningConfig::default(),
+            sprt: SprtConfig::default(),
+            confidence: 0.95,
         }
     }
 }
@@ -319,7 +341,15 @@ pub struct ModulePref {
     pub zone: ModuleZone,
 }
 
-pub const MODULE_IDS: [&str; 5] = ["engines", "board", "thoughts", "history", "records"];
+pub const MODULE_IDS: [&str; 7] = [
+    "engines",
+    "board",
+    "thoughts",
+    "history",
+    "records",
+    "stats",
+    "diagnostics",
+];
 
 pub fn module_label_zh(id: &str) -> &'static str {
     match id {
@@ -328,6 +358,8 @@ pub fn module_label_zh(id: &str) -> &'static str {
         "thoughts" => "思考过程",
         "history" => "对局记录",
         "records" => "棋谱导入与云库",
+        "stats" => "批量测试统计",
+        "diagnostics" => "引擎日志与诊断",
         _ => "未知模块",
     }
 }
@@ -342,6 +374,8 @@ pub fn default_module_prefs() -> Vec<ModulePref> {
         pref("engines", ModuleZone::Left),
         pref("board", ModuleZone::Main),
         pref("thoughts", ModuleZone::Main),
+        pref("stats", ModuleZone::Main),
+        pref("diagnostics", ModuleZone::Left),
         pref("history", ModuleZone::Left),
         pref("records", ModuleZone::Left),
     ]
@@ -434,6 +468,8 @@ pub struct ResolvedConfig {
     pub output_dir: PathBuf,
     pub record_dirs: ResolvedRecordDirs,
     pub ui: UiConfig,
+    /// 配置文件所在目录（用于解析开局库等相对路径）。
+    pub base_dir: PathBuf,
 }
 
 impl ResolvedConfig {
@@ -531,6 +567,16 @@ impl ResolvedConfig {
 }
 
 impl AppConfig {
+    /// 输出目录（`output_dir` 未规范化时以配置目录为基准）。
+    pub fn resolved_output_dir(&self, base_dir: &Path) -> PathBuf {
+        let out = Path::new(&self.output_dir);
+        if out.is_absolute() {
+            out.to_path_buf()
+        } else {
+            base_dir.join(out)
+        }
+    }
+
     /// 读取配置，返回配置与它所在目录（用于解析相对路径）。
     pub fn load(path: &Path) -> Result<(Self, PathBuf), String> {
         let text = fs::read_to_string(path)
@@ -593,6 +639,7 @@ impl AppConfig {
             output_dir,
             record_dirs,
             ui: self.ui.clone(),
+            base_dir: base_dir.to_path_buf(),
         };
         resolved.validate_runtime()?;
         Ok(resolved)
@@ -646,6 +693,14 @@ impl AppConfig {
         if game.max_plies < 4 {
             return Err("安全步数上限不能小于 4".into());
         }
+        game.opening.validate()?;
+        if !(0.5..=0.999).contains(&game.confidence) || !game.confidence.is_finite() {
+            return Err("统计置信水平必须在 0.5 到 0.999 之间".into());
+        }
+        if game.sprt.enabled && self.selected.len() != 2 {
+            return Err("SPRT 提前停止仅在恰好两个已选引擎时可用".into());
+        }
+        game.sprt.validate()?;
         if game.record_formats.is_empty() {
             return Err("至少选择一种棋谱格式（PGN / TXT / JSON）".into());
         }
@@ -699,9 +754,12 @@ impl AppConfig {
             if !seen_ids.insert(engine.id.clone()) {
                 return Err(format!("引擎 ID '{}' 重复", engine.id));
             }
-            if engine.protocol != "uci" {
+            if !matches!(
+                engine.protocol.to_ascii_lowercase().as_str(),
+                "uci" | "ucci"
+            ) {
                 return Err(format!(
-                    "引擎 '{}' 的协议 '{}' 不受支持；当前为 uci",
+                    "引擎 '{}' 的协议 '{}' 不受支持；可选 uci / ucci",
                     engine.name, engine.protocol
                 ));
             }

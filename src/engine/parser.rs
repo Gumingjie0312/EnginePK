@@ -95,8 +95,14 @@ pub fn parse_bestmove(line: &str) -> Option<BestMove> {
     Some(BestMove { mv, ponder })
 }
 
-/// 解析 UCI `info` 的常用字段。`info string ...` 返回 None；原始终保留在事件里。
+/// 解析 UCI / UCCI `info` 的常用字段。`info string ...` 返回 None；原始终保留在事件里。
 pub fn parse_search_info(line: &str) -> Option<SearchInfo> {
+    parse_search_info_for(line, crate::engine::Protocol::Uci)
+}
+
+/// 按指定协议解析 `info`。UCCI 的分数行常写成 `score -15`（行棋方视角、
+/// 单位为分，等价于 `cp -15`），本函数把它规范化为 `cp -15`。
+pub fn parse_search_info_for(line: &str, protocol: crate::engine::Protocol) -> Option<SearchInfo> {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     if tokens.first().copied() != Some("info") || tokens.len() < 2 {
         return None;
@@ -113,10 +119,17 @@ pub fn parse_search_info(line: &str) -> Option<SearchInfo> {
             "multipv" => info.multipv = next_value(&tokens, &mut i).and_then(|v| v.parse().ok()),
             "score" => {
                 let kind = next_value(&tokens, &mut i);
-                let value = next_value(&tokens, &mut i);
-                if let (Some(kind), Some(value)) = (kind, value) {
-                    if kind == "cp" || kind == "mate" {
-                        info.score = Some(format!("{kind} {value}"));
+                if kind == Some("cp") || kind == Some("mate") {
+                    let value = next_value(&tokens, &mut i);
+                    if let Some(value) = value {
+                        info.score = Some(format!("{} {value}", kind.unwrap_or("cp")));
+                    }
+                } else if protocol == crate::engine::Protocol::Ucci {
+                    // UCCI: `score -15`，单位分，无 `cp` 关键字。
+                    if let Some(value) = kind {
+                        if value.parse::<i32>().is_ok() {
+                            info.score = Some(format!("cp {value}"));
+                        }
                     }
                 }
             }
@@ -124,6 +137,7 @@ pub fn parse_search_info(line: &str) -> Option<SearchInfo> {
             "nps" => info.nps = next_value(&tokens, &mut i).and_then(|v| v.parse().ok()),
             "hashfull" => info.hashfull = next_value(&tokens, &mut i).and_then(|v| v.parse().ok()),
             "time" => info.time_ms = next_value(&tokens, &mut i).and_then(|v| v.parse().ok()),
+            // UCCI 的 `pv` 与 UCI 相同；`banmoves` 等其余字段忽略。
             "pv" => {
                 info.pv = tokens[i + 1..].iter().map(|s| s.to_string()).collect();
                 break;

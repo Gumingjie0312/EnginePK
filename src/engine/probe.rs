@@ -2,6 +2,7 @@
 
 use super::parser::parse_option_line;
 use super::process::{read_line_lossy, spawn_engine_command};
+use super::protocol::Protocol;
 use super::EngineInfo;
 use std::io::{BufReader, Write};
 use std::path::Path;
@@ -11,6 +12,16 @@ use std::time::{Duration, Instant};
 
 /// 发送 `uci`，读取 `id` 与全部 `option`，等到 `uciok` 后退出引擎。
 pub fn probe_engine(path: &Path, args: &[String], timeout: Duration) -> Result<EngineInfo, String> {
+    probe_engine_with_protocol(path, args, timeout, Protocol::Uci)
+}
+
+/// 按协议探测：UCI 发送 `uci` 等 `uciok`，UCCI 发送 `ucci` 等 `ucciok`。
+pub fn probe_engine_with_protocol(
+    path: &Path,
+    args: &[String],
+    timeout: Duration,
+    protocol: Protocol,
+) -> Result<EngineInfo, String> {
     if !path.is_file() {
         return Err(format!("找不到引擎可执行文件：{}", path.display()));
     }
@@ -35,9 +46,9 @@ pub fn probe_engine(path: &Path, args: &[String], timeout: Duration) -> Result<E
         }
     });
     stdin
-        .write_all(b"uci\n")
+        .write_all(format!("{}\n", protocol.handshake()).as_bytes())
         .and_then(|_| stdin.flush())
-        .map_err(|e| format!("无法向引擎发送 uci：{e}"))?;
+        .map_err(|e| format!("无法向引擎发送 {}：{e}", protocol.handshake()))?;
     let deadline = Instant::now() + timeout;
     let mut info = EngineInfo::default();
     let mut saw_uciok = false;
@@ -54,7 +65,7 @@ pub fn probe_engine(path: &Path, args: &[String], timeout: Duration) -> Result<E
                     info.author = author.trim().to_string();
                 } else if let Some(option) = parse_option_line(&line) {
                     info.options.push(option);
-                } else if line.trim() == "uciok" {
+                } else if line.trim() == protocol.handshake_ok() {
                     saw_uciok = true;
                     break;
                 }
@@ -79,8 +90,10 @@ pub fn probe_engine(path: &Path, args: &[String], timeout: Duration) -> Result<E
     let _ = child.wait();
     if !saw_uciok {
         return Err(format!(
-            "引擎在 {} 秒内没有返回 uciok；请确认它是支持 UCI 的中国象棋引擎",
-            timeout.as_secs_f64()
+            "引擎在 {} 秒内没有返回 {}；请确认它是支持 {} 的中国象棋引擎",
+            timeout.as_secs_f64(),
+            protocol.handshake_ok(),
+            protocol.label()
         ));
     }
     if info.name.is_empty() {

@@ -1,6 +1,7 @@
 //! 端到端测试：通过真实 CLI 子进程启动内置 UCI 模拟引擎，覆盖调度、计时、
 //! Ponder、多种棋规终局、思考摘要、多格式棋谱分类归档与异常判负。
 
+use enginepk::record_view::RecordView;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::fs;
@@ -137,6 +138,242 @@ fn files_under(root: &Path) -> Vec<PathBuf> {
     walk(root, &mut out);
     out.sort();
     out
+}
+
+#[test]
+fn probe_and_play_ucci_engine_end_to_end() {
+    let output = Command::new(cli_exe())
+        .args([
+            "probe",
+            "--protocol",
+            "ucci",
+            "--path",
+            cli_exe(),
+            "--arg",
+            "mock-uci",
+            "--json",
+            "--timeout-sec",
+            "5",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "probe ucci failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let info: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(info["name"].as_str().unwrap().contains("UCCI"), "{info}");
+    assert!(!info["options"].as_array().unwrap().is_empty());
+
+    let dir = temp_case("ucci-game");
+    let mut red = mock_engine(
+        "ucci-red",
+        "UCCI 红方",
+        &["--script", "d8e8", "--delay-ms", "0"],
+    );
+    red["protocol"] = json!("ucci");
+    let black = mock_engine("uci-black", "UCI 黑方", &["--delay-ms", "0"]);
+    let config = base_config(
+        &dir,
+        vec![red, black],
+        &["ucci-red", "uci-black"],
+        json!({"initial_fen": MATE_IN_ONE_FEN, "move_time_sec": 10}),
+    );
+    let (ok, events, stderr) = run_case(&dir, &config, &[]);
+    assert!(ok, "UCCI 对局失败：{stderr}");
+    assert_eq!(of_type(&events, "game_end")[0]["result"], "red_win");
+    let logs: Vec<String> = fs::read_dir(dir.join("records").join("logs"))
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("log"))
+        .map(|entry| fs::read_to_string(entry.path()).unwrap())
+        .collect();
+    assert!(logs.len() >= 2);
+    assert!(
+        logs.iter()
+            .any(|text| text.contains("> ucci") && text.contains("> go time")),
+        "红方日志应包含 UCCI 握手与 go time：{}",
+        logs.join("\n---\n")
+    );
+}
+
+#[test]
+fn random_opening_and_book_are_reproducible_and_reported() {
+    // 随机开局：同一配置两次运行得到相同的每盘初始局面，且不同于标准开局。
+    let run_random =
+        |tag: &str| -> Vec<String> {
+            let dir = temp_case(tag);
+            let config = base_config(
+                &dir,
+                vec![
+                    mock_engine("r", "红", &["--delay-ms", "0"]),
+                    mock_engine("b", "黑", &["--delay-ms", "0"]),
+                ],
+                &["r", "b"],
+                json!({
+                    "total_games": 2,
+                    "max_plies": 4,
+                    "opening": {"mode": "random", "random_plies": 2, "seed": 12345}
+                }),
+            );
+            let (ok, events, stderr) = run_case(&dir, &config, &[]);
+            assert!(ok, "随机开局运行失败：{stderr}");
+            let starts = of_type(&events, "game_start");
+            assert_eq!(starts.len(), 2);
+            for start in &starts {
+                assert!(
+                    start["opening"]
+                        .as_str()
+                        .unwrap_or("")
+                        .starts_with("随机开局"),
+                    "{start}"
+                );
+            }
+            let fens: Vec<String> = starts
+                .iter()
+                .map(|start| start["initial_fen"].as_str().unwrap().to_string())
+                .collect();
+            assert!(fens.iter().all(|fen| fen
+                != "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1"));
+            let _ = fs::remove_dir_all(&dir);
+            fens
+        };
+    assert_eq!(run_random("random-open-a"), run_random("random-open-b"));
+
+    // 开局库：从 moves 行解析 FEN，并在 GameStart.opening 中报告标签。
+    let dir = temp_case("book-open");
+    let book = dir.join("book.txt");
+    fs::write(
+        &book,
+        "moves h2e2 h9g7 # 中炮对屏风马\nmoves b0c2 h9g7 | 起马局\n",
+    )
+    .unwrap();
+    let config = base_config(
+        &dir,
+        vec![
+            mock_engine("r", "红", &["--delay-ms", "0"]),
+            mock_engine("b", "黑", &["--delay-ms", "0"]),
+        ],
+        &["r", "b"],
+        json!({
+            "total_games": 2,
+            "max_plies": 4,
+            "opening": {"mode": "book", "book_path": book.to_string_lossy()}
+        }),
+    );
+    let (ok, events, stderr) = run_case(&dir, &config, &[]);
+    assert!(ok, "开局库运行失败：{stderr}");
+    let starts = of_type(&events, "game_start");
+    for start in &starts {
+        assert!(start["opening"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("开局库"));
+    }
+}
+
+#[test]
+fn sprt_stops_match_early_and_reports_statistics() {
+    let dir = temp_case("sprt");
+    let config = base_config(
+        &dir,
+        vec![
+            mock_engine("strong", "强方", &["--script", "d8e8", "--delay-ms", "0"]),
+            mock_engine("weak", "弱方", &["--delay-ms", "0"]),
+        ],
+        &["strong", "weak"],
+        json!({
+            "initial_fen": MATE_IN_ONE_FEN,
+            "total_games": 100,
+            "swap_colors_each_game": false,
+            "move_time_sec": 10,
+            "record_formats": ["json"],
+            "sprt": {"enabled": true, "elo0": 0.0, "elo1": 50.0, "alpha": 0.05, "beta": 0.05}
+        }),
+    );
+    let (ok, events, stderr) = run_case(&dir, &config, &[]);
+    assert!(ok, "SPRT 运行失败：{stderr}");
+    let end = of_type(&events, "match_end")[0];
+    assert_eq!(end["aborted"], false);
+    assert!(end["finished_games"].as_u64().unwrap() < 100);
+    assert_eq!(end["stats"]["sprt"]["decision"], "accept_h1");
+    let final_progress = of_type(&events, "progress").last().copied().unwrap();
+    assert_eq!(final_progress["stats"]["engines"][0]["score_rate"], 1.0);
+    assert!(
+        final_progress["stats"]["engines"][0]["games"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(final_progress["stats"]["pairs"][0]["a_score_rate"], 1.0);
+    assert_eq!(final_progress["stats"]["engines"][0]["elo"], Value::Null);
+    let last_status = of_type(&events, "status").last().copied().unwrap();
+    assert_eq!(last_status["state"], "finished");
+    assert!(last_status["message"].as_str().unwrap().contains("SPRT"));
+}
+
+#[test]
+fn game_json_records_evaluations_for_review() {
+    let dir = temp_case("eval-json");
+    let config = mate_config(&dir);
+    let (ok, events, stderr) = run_case(&dir, &config, &[]);
+    assert!(ok, "{stderr}");
+    let end = of_type(&events, "game_end")[0];
+    let paths = record_paths(end);
+    let json_path = by_ext(&paths, "json").clone();
+    let value: Value = serde_json::from_str(&fs::read_to_string(&json_path).unwrap()).unwrap();
+    let evals = value["evaluations"]
+        .as_array()
+        .expect("JSON 棋谱应包含 evaluations");
+    assert!(!evals.is_empty());
+    assert!(evals[0]["ply"].as_u64().unwrap() >= 1);
+    assert!(evals[0]["cp"].is_number() || evals[0]["mate"].is_number());
+    let views = RecordView::from_file(&json_path).unwrap();
+    assert!(
+        !views[0].evaluations.is_empty(),
+        "导入 JSON 后应带回评估曲线"
+    );
+}
+
+#[test]
+fn engine_crash_writes_log_and_crash_diagnostic() {
+    let dir = temp_case("crash-log");
+    let config = base_config(
+        &dir,
+        vec![
+            mock_engine(
+                "red",
+                "会崩溃的红方",
+                &["--crash-at", "1", "--delay-ms", "0"],
+            ),
+            mock_engine("black", "黑方", &["--delay-ms", "0"]),
+        ],
+        &["red", "black"],
+        json!({"initial_fen": MATE_IN_ONE_FEN, "move_time_sec": 10, "record_formats": ["json"]}),
+    );
+    let (ok, events, stderr) = run_case(&dir, &config, &[]);
+    assert!(ok, "{stderr}");
+    let end = of_type(&events, "game_end")[0];
+    assert_eq!(end["reason"], "engine_error");
+    let diagnostics = of_type(&events, "engine_diagnostic");
+    let crash = diagnostics
+        .iter()
+        .find_map(|item| item["crash_path"].as_str())
+        .expect("崩溃后应发出带 crash_path 的诊断事件");
+    let crash_path = Path::new(crash);
+    assert!(crash_path.is_file(), "崩溃报告应存在：{crash}");
+    let text = fs::read_to_string(crash_path).unwrap();
+    assert!(text.contains("原因："), "{text}");
+    assert!(text.contains("退出状态："), "{text}");
+    assert!(text.contains("最近"), "{text}");
+    let logs: Vec<PathBuf> = fs::read_dir(dir.join("records").join("logs"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("log"))
+        .collect();
+    assert!(logs.len() >= 2, "每方都应有一份引擎日志：{logs:?}");
 }
 
 const MATE_IN_ONE_FEN: &str = "4k4/1N1R1R3/9/9/9/9/4P4/9/9/4K4 w - - 0 1";
@@ -913,6 +1150,12 @@ fn stdin_pause_stops_pondering_until_resume_and_stop_aborts_cleanly() {
         wait_child(child, Duration::from_secs(3)),
         "停止后 CLI 应及时退出"
     );
-    assert!(files_under(&dir.join("records")).is_empty());
+    // 未完成的对局不应产生棋谱；但引擎原始日志（records/logs）是允许的。
+    assert!(files_under(&dir.join("records"))
+        .iter()
+        .all(|path| !matches!(
+            path.extension().and_then(|ext| ext.to_str()),
+            Some("pgn" | "json" | "txt")
+        )));
     let _ = fs::remove_dir_all(dir);
 }

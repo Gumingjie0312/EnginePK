@@ -203,3 +203,13 @@ GameStart/MovePlayed ──sync_board_from_fen──▶ board_position / board_h
 - `src/gui` 在所有桌面 OS 编译；GUI 子系统属性仅 Windows 启用（`#![cfg_attr(windows, windows_subsystem = "windows")]`）；子进程创建 `CREATE_NO_WINDOW` 仅 Windows；其余路径/进程/字体逻辑可移植。
 - Release profile：`opt-level="s"`、`lto="thin"`、`codegen-units=1`、`strip=true`、`panic="abort"`。
 - `.github/workflows/ci.yml` 三系统 `cargo fmt --check` + `cargo test --all-targets` + `cargo build --release --bins`；本地 Windows 主机运行测试与 GUI，Linux/macOS 交叉 `cargo check`（仅编译检查，未在目标 OS 启动窗口）。
+
+## 8. 1.1.0 架构补充
+
+- **批量统计**：`src/stats.rs` 提供纯函数 `rate_statistics`、`sprt_status`、`compute_stats` 与可序列化 `MatchStats`；`MatchEvent::Progress` / `MatchEnd` 带 `stats`。`MatchSummary`、`ResumeState.results`、`MatchSession.results` 保存 `GameRecord { red_id, black_id, result }`，保证续赛后逐对统计和 SPRT 连续。恰好两个已选引擎且 `game.sprt.enabled` 时，每盘后检查 `SprtDecision`，非 `Continue` 即提前结束并写出 `sprt_decision`。
+- **开局库/随机开局**：`src/opening.rs` 解析文本开局库（FEN 行 / `moves ...` 行），`game_seed(seed, game_number)` 使用 SplitMix64 保持确定性；`random_opening` 从基础 FEN 走合法半回合。`run_match_with_resume` 每盘调用 `prepare_opening` 得到本盘 `initial_fen`/`opening` 标签，`GameSession::engine_position_command` 使用本盘 FEN。
+- **UCCI**：`src/engine/protocol.rs` 定义 `Protocol`；`initialize_side` 按 `EngineConfig.protocol` 发送 `uci/ucci`、`ucinewgame` 可选；`go_command` 为 UCCI 生成 `go time/opptime/increment`；`parse_search_info_for` 兼容 UCCI 无 `cp` 评分；`probe_engine_with_protocol` 与 `mock-uci` 的 `ucci` 分支用于探测/端到端测试。
+- **评估曲线**：`EvaluationPoint` 在 `handle_engine_line` 中对前台 `multipv 1` 评分转成红方视角，`GameSession.evaluations` 写入 `RecordMeta.evaluations` → JSON `evaluations` → `RecordView.evaluations`；GUI 统计模块实时绘图，预览窗口显示曲线和最大转折跳转。
+- **日志诊断**：`src/engine_log.rs` 写 `records/logs/*.log` 与 `records/logs/crashes/*_crash.txt`；`GameSession::diagnose_crash` 在超时/非法着/EngineError 时发 `EngineDiagnostic`；GUI 诊断模块列出并可打开文件。
+- **GUI 性能**：`GuiApp.board_valid_cache` 按 FEN 缓存合法局面；`thought_panel` 用 `ScrollArea::show_rows` 虚拟化并固定最新行高亮；`poll_workers` 批量取出消息并合并同一方连续的 `Thinking` 事件。GUI 新增 `stats`、`diagnostics` 模块（共 7 个）。
+- **发布/安装包**：`.github/workflows/release.yml` 的 `meta` job 从 `Cargo.toml` 读取版本，构建 job 产出 zip/tar.gz 后由 `scripts/package-linux.sh` 生成 `.deb`/`.rpm`、`scripts/package-macos.sh` 生成 `.app`+`.dmg`，release job 生成 `SHA256SUMS-<version>.txt`；Linux 启动器与 macOS `.app` 使用用户目录配置并通过 `ENGINEPK_CONFIG_DIR` 初始化。

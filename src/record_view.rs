@@ -38,6 +38,8 @@ pub struct RecordView {
     pub notations: Vec<String>,
     /// `positions.len() == moves.len() + 1`，`positions[0]` 为起始局面。
     pub positions: Vec<XiangqiPosition>,
+    /// 每步的前台评估（来自 JSON 棋谱；用于评估曲线与复盘）。
+    pub evaluations: Vec<crate::events::EvaluationPoint>,
 }
 
 impl RecordView {
@@ -106,6 +108,7 @@ impl RecordView {
             moves,
             notations,
             positions,
+            evaluations: info.evaluations.clone(),
         })
     }
 

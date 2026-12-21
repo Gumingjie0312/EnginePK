@@ -1,8 +1,9 @@
-# EnginePK 全功能测试报告（0.2.0 / 0.3.0 / 1.0.0）
+# EnginePK 全功能测试报告（0.2.0 / 0.3.0 / 1.0.0 / 1.1.0）
 
 - 测试日期：2026-12-21
 - 测试环境：Windows 11 专业版（NT 10.0.26300），x64；Rust 1.100.1 / Cargo 1.100.1（GNU 工具链）
 - 被测版本：0.2.0 全功能基线；0.3.0 增补（版本显示 + 检查更新）见第 6 节；1.0.0 增补（图标全链路接入 + 引擎思考箭头）见第 7 节。均为 release 构建。
+- 1.1.0 增补（批量统计/SPRT、开局库与随机开局、UCCI、评估曲线与复盘、引擎日志与崩溃诊断、安装包）见第 8 节。
 - 结论：**通过**。0.2.0：自动化测试 59 项通过 + 1 项联网测试（单独运行通过，合计 60 项通过）；CLI 黑盒矩阵 72 项断言全部通过；GUI 全部功能按清单实跑通过。测试期间发现 1 个真实缺陷（“棋谱”设置文件夹文本框不保存输入），已修复、回归并纳入该版本。
 - 0.3.0 增补：新增 `tests/update_check.rs`（7 通过 + 1 联网 ignored）；全量 `cargo test --all-targets` 为 **66 项通过、2 项忽略**（两项联网测试单独运行均通过，合计 68 项通过）；`enginepk check-update` 与 GUI 检查更新实跑通过（最新版本 / 发现新版本 / 失败三种状态），详见第 6 节。
 
@@ -228,3 +229,24 @@
 
 - 未对四种主题、全部语言逐一截图；箭头颜色使用主题的 `jade` 强调色并带随明暗主题变化的阴影，截图为默认墨玉主题。正式对局（非模拟器）的多个 `multipv` 行遵循同一规则：只绘制 `multipv 1`（缺省视为 1）且经合法性校验的前台首选着。
 - 操作系统级窗口/任务栏标题栏未纳入 egui 帧缓冲截图；其图标由同一 `window_icon()` RGBA 解码，并已通过可执行文件资源提取验证。macOS/Linux 的窗口图标使用同一运行时路径；可执行文件图标资源仅在 Windows 目标嵌入。
+
+## 8. 1.1.0 增补：批量测试、UCCI、复盘、日志与安装包
+
+### 8.1 自动化测试
+
+- `cargo test --all-targets`：**84 passed, 2 ignored**（忽略项仍为联网云库与联网 GitHub Releases 检查）。
+- 新增单元测试：`stats.rs`（Elo 0.75 ≈ +190.85、置信区间/LOS、全胜全负、SPRT 上下界与全和棋）、`opening.rs`（FEN/moves 解析、坏行报错、确定性随机、盘间变化、配置校验）、`engine::protocol`（UCI/UCCI 握手与 `go wtime/btime` vs `go time/opptime`）、`engine_log`（日志尾部与崩溃报告内容）。
+- 新增端到端测试（`tests/engine_flow.rs`）：`probe --protocol ucci` 探测并以 UCCI 红方 + UCI 黑方完成整盘；随机开局同种子两次运行一致且不同于标准开局、开局库报告标签；SPRT 在两引擎全胜场景提前结束并输出 `stats.sprt.decision=accept_h1`；JSON 棋谱含 `evaluations` 且 `RecordView` 可回读；引擎崩溃写出 `.log` 与 `_crash.txt` 诊断。
+- 续赛测试：`ResumeState.results` / `MatchSession.results` 持久化逐盘结果，续赛后逐对统计和 SPRT 与完整运行一致；旧存档缺少 `results` 时按空列表兼容。日志目录 `records/logs` 不干扰“未完成盘次不新增棋谱”的断言。
+
+### 8.2 功能验证
+
+- CLI：`enginepk --version` → `enginepk 1.1.0`；`probe --protocol ucci` 输出 UCCI 模拟器选项；`run --opening-mode random --random-plies 4 --sprt --sprt-elo0 0 --sprt-elo1 50` 可用；人类可读模式打印 Elo/CI/SPRT 与引擎日志路径。
+- GUI（1.1.0 源码 + 真实 egui 窗口，mock 引擎，临时自捕获驱动验证后已移除）：统计模块显示“UCCI 红方 3/0/3/0、50.0%、-0.0 [-0.0, -0.0] ±0.0、LOS 50.0%”与逐对交手数据；顶栏显示 `v1.1.0`；状态栏显示随机开局（“炮二进四 马8进7 炮八平三 马7退5”）；左侧“引擎日志与诊断”模块列出各盘引擎原始日志并可点击“打开日志目录”“打开日志”；截图见 `docs/screenshots/gui-stats-1.1.png`。评估曲线在统计模块中由 `evaluation_points` 实时绘制、预览窗口绘制 `RecordView.evaluations` 并可跳到最大转折点（数据由自动化测试覆盖）；UCCI 添加引擎窗口协议选择与统计/诊断 UI 通过同一构建加载验证。验证结束后 QA 自捕获代码已完全移除。
+- 安装包：Linux runner 用 `scripts/package-linux.sh` 构建 `.deb` 与 `.rpm`（`dpkg-deb --root-owner-group`、`rpmbuild -bb`），macOS runner 用 `scripts/package-macos.sh` 生成 `EnginePK.app` 与 `.dmg`（`hdiutil create/verify`）；release 工作流同时保留 zip 与 tar.gz 并生成 `SHA256SUMS-1.1.0.txt`。本地 Windows 运行 `scripts/package.ps1` 产出 `enginepk-1.1.0-windows-x64.zip` 与本地校验文件。
+
+### 8.3 限制
+
+- 置信区间为正态近似（样本少时偏宽、全胜/全负无有限界，显示 ±∞）；SPRT 为简化三项分布近似，仅对恰好两个引擎启用。
+- UCCI 仅实现探测、握手、`position`、`go`、`time/opptime`、`bestmove/info` 常用子集；不支持后台思考与 UCCI 特有命令（`banmoves` 等）。
+- 评估曲线只记录前台 `multipv 1` 首选着评分；无评分信息的引擎/棋谱不会凭空生成评估。

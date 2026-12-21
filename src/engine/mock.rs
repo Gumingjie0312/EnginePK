@@ -43,6 +43,8 @@ struct MockState {
     searches: u32,
     forced_index: usize,
     ponder_move: Option<(BestMove, bool)>,
+    /// UCCI 模式：握手使用 `ucci`/`ucciok`，`go` 使用 `time/opptime`。
+    ucci: bool,
 }
 
 fn out(line: &str) {
@@ -112,6 +114,7 @@ impl MockState {
             searches: 0,
             forced_index: 0,
             ponder_move: None,
+            ucci: false,
         }
     }
 
@@ -210,18 +213,26 @@ impl MockState {
         } else {
             -12 - (self.searches as i32 % 19)
         };
-        out(&format!(
-            "info depth 1 seldepth 2 multipv 1 score cp {score} nodes {} nps {} hashfull {} time 0 pv {pv}",
-            mine * 13 + 7,
-            (mine * 13 + 7) * 900,
-            self.searches % 1000
-        ));
-        out(&format!(
-            "info depth 2 seldepth 4 multipv 1 score cp {score} nodes {} nps {} hashfull {} time 1 pv {pv}",
-            mine * 51 + 33,
-            (mine * 51 + 33) * 1200,
-            self.searches % 1000
-        ));
+        if self.ucci {
+            // UCCI 常见格式：没有 `cp` 关键字的分数，使用 `depth`/`time`/`pv`。
+            out(&format!(
+                "info depth 2 seldepth 4 time 1 nodes {} score {score} pv {pv}",
+                mine * 51 + 33
+            ));
+        } else {
+            out(&format!(
+                "info depth 1 seldepth 2 multipv 1 score cp {score} nodes {} nps {} hashfull {} time 0 pv {pv}",
+                mine * 13 + 7,
+                (mine * 13 + 7) * 900,
+                self.searches % 1000
+            ));
+            out(&format!(
+                "info depth 2 seldepth 4 multipv 1 score cp {score} nodes {} nps {} hashfull {} time 1 pv {pv}",
+                mine * 51 + 33,
+                (mine * 51 + 33) * 1200,
+                self.searches % 1000
+            ));
+        }
         out("info string EnginePKMock demo engine (not a strength engine)");
     }
 
@@ -311,7 +322,10 @@ impl MockState {
     }
 
     fn handle_go(&mut self, rest: &str) {
-        let pondering = rest.split_whitespace().any(|token| token == "ponder");
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        let pondering = tokens.iter().any(|token| *token == "ponder");
+        // UCCI 的 `go time X opptime Y` 没有 `ponder` 时按常规搜索；若请求了
+        // `go ponder` 但未给时间，同样直接走一步，保证模拟器不会卡住。
         if pondering {
             let legal = self.legal();
             let (best, from_script) = self.prepare_bestmove(&legal);
@@ -338,6 +352,15 @@ impl MockState {
                         out(&option);
                     }
                     out("uciok");
+                }
+                "ucci" => {
+                    self.ucci = true;
+                    out("id name EnginePKMock UCCI 0.1");
+                    out("id author EnginePK demo");
+                    for option in option_lines(&self.style) {
+                        out(&option);
+                    }
+                    out("ucciok");
                 }
                 "isready" => out("readyok"),
                 "ucinewgame" => {

@@ -46,6 +46,16 @@
         "zone": "main"
       },
       {
+        "id": "stats",
+        "enabled": true,
+        "zone": "main"
+      },
+      {
+        "id": "diagnostics",
+        "enabled": true,
+        "zone": "left"
+      },
+      {
         "id": "history",
         "enabled": true,
         "zone": "left"

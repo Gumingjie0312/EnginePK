@@ -10,14 +10,17 @@
 pub mod cloud;
 pub mod config;
 pub mod engine;
+pub mod engine_log;
 pub mod events;
 pub mod gui;
 pub mod i18n;
 pub mod import;
 pub mod match_runner;
+pub mod opening;
 pub mod record_view;
 pub mod schedule;
 pub mod session;
+pub mod stats;
 pub mod thinking_arrow;
 pub mod update;
 pub mod variant;

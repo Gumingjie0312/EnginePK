@@ -40,9 +40,13 @@ if (Test-Path -LiteralPath (Join-Path $root 'assets')) {
 
 $release = Join-Path $root 'release'
 New-Item -ItemType Directory -Force -Path $release | Out-Null
-$zip = Join-Path $release 'enginepk-1.0.0-windows-x64.zip'
+$cargoToml = Get-Content -LiteralPath (Join-Path $root 'Cargo.toml') -Raw
+if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw 'cannot read version from Cargo.toml' }
+$version = $Matches[1]
+$zip = Join-Path $release "enginepk-$version-windows-x64.zip"
 if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
 $oldNames = @(
+    'enginepk-1.0.0-windows-x64.zip',
     'enginepk-0.3.0-windows-x64.zip',
     'enginepk-0.2.0-windows-x64.zip',
     'enginepk-0.1beta-windows-x64.zip',
@@ -62,3 +66,11 @@ Compress-Archive -Path (Join-Path $dist '*') -DestinationPath $zip -CompressionL
 Write-Host "Packaged $zip"
 Get-ChildItem -LiteralPath $dist | Select-Object Name, Length
 Get-Item -LiteralPath $zip | Select-Object FullName, Length
+$sums = Join-Path $release "SHA256SUMS-$version.txt"
+$lines = @(
+    "$((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash)  $zip",
+    "$((Get-FileHash -LiteralPath (Join-Path $dist 'enginepk-gui.exe') -Algorithm SHA256).Hash)  $(Join-Path $dist 'enginepk-gui.exe')",
+    "$((Get-FileHash -LiteralPath (Join-Path $dist 'enginepk.exe') -Algorithm SHA256).Hash)  $(Join-Path $dist 'enginepk.exe')"
+)
+[IO.File]::WriteAllLines($sums, $lines, [Text.UTF8Encoding]::new($false))
+Write-Host "Checksums written to $sums"

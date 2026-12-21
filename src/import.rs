@@ -3,6 +3,7 @@
 //! 导入结果只产出规范 FEN 与合法 ICCS 着法序列，不依赖窗口；可在 CLI、
 //! 自动化测试或以后其它前端中复用。
 
+use crate::events::EvaluationPoint;
 use crate::variant::xiangqi::notation::parse_notation;
 use crate::variant::xiangqi::{XiangqiMove, XiangqiPosition, INITIAL_FEN};
 use serde_json::Value;
@@ -40,6 +41,8 @@ pub struct RecordInfo {
     pub rule: Option<String>,
     /// “红胜 / 黑胜 / 和棋”之类的结果文字。
     pub result_label: Option<String>,
+    /// 评估曲线（来自机斗 JSON 棋谱的 `evaluations`，其他来源为空）。
+    pub evaluations: Vec<EvaluationPoint>,
 }
 
 impl ImportedPosition {
@@ -301,6 +304,10 @@ fn game_from_json(value: &Value, source: &Path, index: usize) -> Option<Imported
         rule: get_text("rule"),
         result_label: get_text("result_label")
             .or_else(|| result.as_deref().and_then(result_label_from_code)),
+        evaluations: object
+            .get("evaluations")
+            .and_then(|value| serde_json::from_value::<Vec<EvaluationPoint>>(value.clone()).ok())
+            .unwrap_or_default(),
     };
     Some(ImportedPosition {
         source: source.to_string_lossy().into_owned(),
@@ -521,6 +528,7 @@ fn finish_pgn_game(
             .as_deref()
             .and_then(result_label_from_code)
             .or_else(|| result.as_deref().and_then(result_label_from_code)),
+        evaluations: Vec::new(),
     };
     Some(ImportedPosition {
         source: source.to_string_lossy().into_owned(),

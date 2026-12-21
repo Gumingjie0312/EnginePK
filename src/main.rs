@@ -3,7 +3,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use enginepk::config::{AppConfig, EngineConfig, RecordDirs};
-use enginepk::engine::{probe_engine, EngineInfo};
+use enginepk::engine::{probe_engine_with_protocol, EngineInfo, Protocol};
 use enginepk::events::{GameResult, MatchEvent};
 use enginepk::match_runner::{run_match_with_resume, Control, ResumeState};
 use enginepk::variant::xiangqi::Xiangqi;
@@ -152,6 +152,53 @@ struct RunArgs {
     /// （窗口从任务存档生成该文件；一般无需手动填写）
     #[arg(long, value_name = "FILE")]
     resume: Option<PathBuf>,
+    /// 开局模式：off / book / random（覆盖配置）
+    #[arg(long, value_enum)]
+    opening_mode: Option<OpeningModeArg>,
+    /// 开局库文本文件（FEN 行或 moves 行；隐含 --opening-mode book）
+    #[arg(long, value_name = "FILE")]
+    opening_book: Option<PathBuf>,
+    /// 随机开局半回合数（1..=40；隐含 --opening-mode random）
+    #[arg(long)]
+    random_plies: Option<u8>,
+    /// 随机开局/开局库抽取种子
+    #[arg(long)]
+    opening_seed: Option<u64>,
+    /// 启用 SPRT 提前停止（仅恰好两个引擎）
+    #[arg(long)]
+    sprt: bool,
+    /// SPRT 原假设 Elo（默认沿用配置，通常 0）
+    #[arg(long)]
+    sprt_elo0: Option<f64>,
+    /// SPRT 备择假设 Elo（默认沿用配置，通常 10）
+    #[arg(long)]
+    sprt_elo1: Option<f64>,
+    /// SPRT 第一类错误概率 alpha
+    #[arg(long)]
+    sprt_alpha: Option<f64>,
+    /// SPRT 第二类错误概率 beta
+    #[arg(long)]
+    sprt_beta: Option<f64>,
+    /// Elo 置信水平（0.5..=0.999）
+    #[arg(long)]
+    confidence: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum OpeningModeArg {
+    Off,
+    Book,
+    Random,
+}
+
+impl From<OpeningModeArg> for enginepk::opening::OpeningMode {
+    fn from(value: OpeningModeArg) -> Self {
+        match value {
+            OpeningModeArg::Off => Self::Off,
+            OpeningModeArg::Book => Self::Book,
+            OpeningModeArg::Random => Self::Random,
+        }
+    }
 }
 
 #[derive(Args, Debug, Clone)]
@@ -168,6 +215,9 @@ struct ProbeArgs {
     /// 输出 JSON（窗口读取此格式）
     #[arg(long)]
     json: bool,
+    /// 引擎协议：uci 或 ucci
+    #[arg(long, default_value = "uci")]
+    protocol: String,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -257,6 +307,13 @@ fn default_config_path(cli: &Cli) -> PathBuf {
     if let Some(path) = &cli.config {
         return path.clone();
     }
+    // Linux deb/rpm 安装后的启动器会把配置目录固定到用户目录（~/.config/enginepk）。
+    if let Some(dir) = std::env::var_os("ENGINEPK_CONFIG_DIR") {
+        let dir = PathBuf::from(dir);
+        if !dir.as_os_str().is_empty() {
+            return dir.join("config.json");
+        }
+    }
     let cwd_config = PathBuf::from("config.json");
     if cwd_config.is_file() {
         return cwd_config;
@@ -285,10 +342,12 @@ fn load_config(cli: &Cli) -> Result<(AppConfig, PathBuf, PathBuf)> {
 }
 
 fn run_probe(args: ProbeArgs) -> Result<()> {
-    let info = probe_engine(
+    let protocol = Protocol::parse(&args.protocol);
+    let info = probe_engine_with_protocol(
         &args.path,
         &args.args,
         Duration::from_secs(args.timeout_sec),
+        protocol,
     )
     .map_err(|e| anyhow!(e))?;
     if args.json {
@@ -304,7 +363,7 @@ fn print_engine_info(info: &EngineInfo) {
     if !info.author.is_empty() {
         println!("作者：{}", info.author);
     }
-    println!("UCI 选项（{} 个）：", info.options.len());
+    println!("引擎选项（{} 个）：", info.options.len());
     for option in &info.options {
         let mut details = Vec::new();
         if !option.default_value.is_empty() {
@@ -568,6 +627,49 @@ fn apply_run_overrides(config: &mut AppConfig, args: &RunArgs) -> Result<()> {
         config.game.record_dirs = RecordDirs::flat(&config.output_dir);
     } else if args.record_dir.is_some() {
         config.game.record_dirs = RecordDirs::under(&config.output_dir);
+    }
+    if let Some(mode) = args.opening_mode {
+        config.game.opening.mode = mode.into();
+    }
+    if let Some(path) = &args.opening_book {
+        let absolute = if path.is_absolute() {
+            path.clone()
+        } else {
+            std::env::current_dir()
+                .context("无法取得当前目录")?
+                .join(path)
+        };
+        config.game.opening.book_path = Some(absolute.to_string_lossy().into_owned());
+        if args.opening_mode.is_none() {
+            config.game.opening.mode = enginepk::opening::OpeningMode::Book;
+        }
+    }
+    if let Some(plies) = args.random_plies {
+        config.game.opening.random_plies = plies;
+        if args.opening_mode.is_none() && args.opening_book.is_none() {
+            config.game.opening.mode = enginepk::opening::OpeningMode::Random;
+        }
+    }
+    if let Some(seed) = args.opening_seed {
+        config.game.opening.seed = seed;
+    }
+    if args.sprt {
+        config.game.sprt.enabled = true;
+    }
+    if let Some(value) = args.sprt_elo0 {
+        config.game.sprt.elo0 = value;
+    }
+    if let Some(value) = args.sprt_elo1 {
+        config.game.sprt.elo1 = value;
+    }
+    if let Some(value) = args.sprt_alpha {
+        config.game.sprt.alpha = value;
+    }
+    if let Some(value) = args.sprt_beta {
+        config.game.sprt.beta = value;
+    }
+    if let Some(value) = args.confidence {
+        config.game.confidence = value;
     }
     Ok(())
 }
@@ -879,6 +981,7 @@ fn print_human_event(out: &mut impl Write, event: &MatchEvent) {
             records,
             scoreboard,
             elapsed_ms,
+            stats,
             ..
         } => {
             let _ = writeln!(out);
@@ -910,6 +1013,64 @@ fn print_human_event(out: &mut impl Write, event: &MatchEvent) {
                     let _ = writeln!(out, "  {path}");
                 }
             }
+            if let Some(stats) = stats {
+                if !stats.engines.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "批量统计（Elo 以 50% 为基准，{}% 置信区间）：",
+                        (stats.confidence * 100.0).round()
+                    );
+                    for engine in &stats.engines {
+                        let elo = match (engine.elo, engine.elo_low, engine.elo_high) {
+                            (Some(elo), Some(lo), Some(hi)) => {
+                                format!("{elo:+.1} [{lo:+.1}, {hi:+.1}]")
+                            }
+                            (Some(elo), _, _) => format!("{elo:+.1}"),
+                            _ => "±∞".into(),
+                        };
+                        let _ = writeln!(
+                            out,
+                            "  {:<22} 场{:>3} 胜{:>3} 和{:>3} 负{:>3} 得分率 {:.1}% Elo {} LOS {:.1}%",
+                            engine.name,
+                            engine.games,
+                            engine.wins,
+                            engine.draws,
+                            engine.losses,
+                            engine.score_rate * 100.0,
+                            elo,
+                            engine.los
+                        );
+                    }
+                    for pair in &stats.pairs {
+                        let _ = writeln!(
+                            out,
+                            "  交手 {} vs {}：{}/{} 盘，a 胜{} 和{} 负{}，a 得分率 {:.1}%",
+                            pair.a_name,
+                            pair.b_name,
+                            pair.games,
+                            pair.games,
+                            pair.a_wins,
+                            pair.draws,
+                            pair.b_wins,
+                            pair.a_score_rate * 100.0
+                        );
+                    }
+                    if let Some(sprt) = &stats.sprt {
+                        let _ = writeln!(
+                            out,
+                            "  SPRT：ELO0={:.1} ELO1={:.1} α={:.2} β={:.2} LLR={:+.3} 边界 [{:.3}, {:.3}] → {}",
+                            sprt.elo0,
+                            sprt.elo1,
+                            sprt.alpha,
+                            sprt.beta,
+                            sprt.llr,
+                            sprt.lower,
+                            sprt.upper,
+                            sprt.decision.label_zh()
+                        );
+                    }
+                }
+            }
         }
         MatchEvent::Error { message, fatal } => {
             let _ = writeln!(
@@ -917,6 +1078,25 @@ fn print_human_event(out: &mut impl Write, event: &MatchEvent) {
                 "  [错误{}] {message}",
                 if *fatal { "·致命" } else { "" }
             );
+        }
+        MatchEvent::EngineDiagnostic {
+            side,
+            name,
+            log_path,
+            crash_path,
+            summary,
+            ..
+        } => {
+            let _ = writeln!(
+                out,
+                "  [引擎日志·{}] {name}：{} 日志 {}",
+                side_mark(*side),
+                summary,
+                log_path
+            );
+            if let Some(path) = crash_path {
+                let _ = writeln!(out, "    崩溃诊断：{path}");
+            }
         }
     }
 }

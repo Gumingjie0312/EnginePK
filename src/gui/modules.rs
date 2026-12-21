@@ -627,6 +627,101 @@ impl GuiApp {
                     .color(p.muted),
                 );
             });
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(3.0);
+        ui.label(
+            RichText::new(i18n::t(
+                "开局库 / 随机开局（按盘号确定性抽取，续赛可复现）",
+                "Opening book / random opening (deterministic per game number; resumable)",
+            ))
+            .size(11.5)
+            .strong()
+            .color(p.text_soft),
+        );
+        ui.add_enabled_ui(!locked, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let previous_mode = game.opening.mode;
+                egui::ComboBox::from_id_salt("menu_opening_mode")
+                    .selected_text(i18n::pick(
+                        previous_mode.label_zh().to_string(),
+                        match previous_mode {
+                            crate::opening::OpeningMode::Off => "Off (starting position)",
+                            crate::opening::OpeningMode::Book => "Opening book",
+                            crate::opening::OpeningMode::Random => "Random opening",
+                        }
+                        .to_string(),
+                    ))
+                    .width(190.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut game.opening.mode,
+                            crate::opening::OpeningMode::Off,
+                            i18n::t("关闭（使用初始局面）", "Off (starting position)"),
+                        );
+                        ui.selectable_value(
+                            &mut game.opening.mode,
+                            crate::opening::OpeningMode::Book,
+                            i18n::t("开局库（随机抽取 FEN）", "Opening book (random position)"),
+                        );
+                        ui.selectable_value(
+                            &mut game.opening.mode,
+                            crate::opening::OpeningMode::Random,
+                            i18n::t("随机开局（随机走 N 步）", "Random opening (N plies)"),
+                        );
+                    });
+                changed |= previous_mode != game.opening.mode;
+                match game.opening.mode {
+                    crate::opening::OpeningMode::Off => {}
+                    crate::opening::OpeningMode::Book => {
+                        let mut book = game.opening.book_path.clone().unwrap_or_default();
+                        ui.add(
+                            egui::TextEdit::singleline(&mut book)
+                                .desired_width(270.0)
+                                .hint_text(i18n::t(
+                                    "开局库文件（FEN / moves 行；相对配置目录）",
+                                    "Book file (FEN / moves lines; relative to config)",
+                                )),
+                        )
+                        .on_hover_text(i18n::t(
+                            "每行一个 FEN（可用 # 注释），或 moves h2e2 h9g7 ...",
+                            "One FEN per line (optional # name), or moves h2e2 h9g7 ...",
+                        ));
+                        if ui.small_button(i18n::t("选择…", "Choose…")).clicked() {
+                            if let Some(path) = super::super::platform::pick_record_file() {
+                                book = path.to_string_lossy().into_owned();
+                            }
+                        }
+                        changed |= game.opening.book_path.as_deref().unwrap_or("") != book;
+                        game.opening.book_path = (!book.trim().is_empty()).then_some(book);
+                    }
+                    crate::opening::OpeningMode::Random => {
+                        ui.label(
+                            RichText::new(i18n::t("随机半回合数", "Random plies"))
+                                .size(10.8)
+                                .color(p.muted),
+                        );
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut game.opening.random_plies)
+                                    .range(1..=40)
+                                    .speed(1.0),
+                            )
+                            .changed();
+                    }
+                }
+                if game.opening.mode != crate::opening::OpeningMode::Off {
+                    ui.label(
+                        RichText::new(i18n::t("种子", "Seed"))
+                            .size(10.8)
+                            .color(p.muted),
+                    );
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut game.opening.seed).speed(1.0))
+                        .changed();
+                }
+            });
+        });
         if locked {
             ui.add_space(4.0);
             ui.label(
@@ -1393,7 +1488,6 @@ impl GuiApp {
                     if index > 0 {
                         ui.add_space(10.0);
                         ui.separator();
-                        ui.add_space(6.0);
                     }
                     self.render_module(ui, id);
                 }
@@ -1406,6 +1500,8 @@ impl GuiApp {
             "engines" => self.module_engines(ui),
             "board" => self.board_module(ui),
             "thoughts" => self.thoughts_module(ui),
+            "stats" => self.stats_module(ui),
+            "diagnostics" => self.diagnostics_module(ui),
             "history" => self.history_card(ui),
             "records" => self.records_module(ui),
             _ => {}
@@ -2618,6 +2714,64 @@ impl GuiApp {
                 );
             });
             ui.add_space(4.0);
+            // 评估曲线与复盘：显示棋谱内保存的每步前台评估；点击曲线下方的
+            // 转折点可直接跳到该步。
+            if !view.evaluations.is_empty() {
+                ui.label(
+                    RichText::new(i18n::t(
+                        "评估曲线（红方视角，正值为红优）· 悬停查看评估与最佳着法",
+                        "Evaluation curve (Red's view; positive = Red better) · hover for score and best move",
+                    ))
+                    .size(11.5)
+                    .strong()
+                    .color(p.text_soft),
+                );
+                Self::draw_evaluation_chart(ui, view.evaluations.clone());
+                // 找出相邻评估变化最大的转折点，提供“复盘跳转”。
+                if let Some((ply, swing)) = biggest_evaluation_swing(&view.evaluations) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(i18n::pick(
+                                format!("最大转折：第 {ply} 步（波动 {swing:.2}）"),
+                                format!("Largest swing: ply {ply} ({swing:.2})"),
+                            ))
+                            .size(10.8)
+                            .color(p.amber),
+                        );
+                        if ui.small_button(i18n::t("跳到转折点", "Jump to swing")).clicked() {
+                            preview.step = ply as usize;
+                            preview.auto_play = false;
+                        }
+                    });
+                }
+                if let Some(point) = view.evaluations.iter().find(|pt| pt.ply == step as u32) {
+                    ui.label(
+                        RichText::new(i18n::pick(
+                            format!(
+                                "本步评估：{} · 最佳：{}",
+                                point.display(),
+                                point
+                                    .best_notation
+                                    .as_deref()
+                                    .or(point.best_move.as_deref())
+                                    .unwrap_or("—")
+                            ),
+                            format!(
+                                "Evaluation: {} · best: {}",
+                                point.display(),
+                                point
+                                    .best_notation
+                                    .as_deref()
+                                    .or(point.best_move.as_deref())
+                                    .unwrap_or("—")
+                            ),
+                        ))
+                        .size(10.8)
+                        .color(p.text_soft),
+                    );
+                }
+                ui.add_space(4.0);
+            }
             // 回放控制
             ui.horizontal_wrapped(|ui| {
                 if ui
@@ -2806,6 +2960,505 @@ impl GuiApp {
             self.preview = Some(preview);
         }
     }
+
+    // ───────────────────────── 批量统计、评估曲线与引擎日志 ─────────────────────────
+
+    fn stats_module(&mut self, ui: &mut Ui) {
+        let p = theme::p();
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(i18n::t("批量测试统计", "Batch statistics"))
+                        .size(15.0)
+                        .strong()
+                        .color(p.text),
+                );
+                ui.label(
+                    RichText::new(i18n::pick(
+                        format!(
+                            "Elo 差 · {:.0}% 置信区间 · 胜率优势概率 LOS · SPRT",
+                            self.config.game.confidence * 100.0
+                        ),
+                        format!(
+                            "Elo difference · {:.0}% confidence interval · LOS · SPRT",
+                            self.config.game.confidence * 100.0
+                        ),
+                    ))
+                    .size(10.8)
+                    .color(p.muted),
+                );
+            });
+            if !self.is_locked() {
+                self.stats_settings_ui(ui);
+            }
+            // 实时评估曲线在首盘进行中也显示（不依赖已完成统计）。
+            if !self.evaluation_points.is_empty() {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(i18n::t(
+                        "当前盘评估曲线（红方视角）",
+                        "Current game evaluation (Red's view)",
+                    ))
+                    .size(11.5)
+                    .strong()
+                    .color(p.text_soft),
+                );
+                Self::draw_evaluation_chart(ui, self.evaluation_points.values().cloned().collect());
+            }
+            let Some(stats) = self.match_stats.clone() else {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(i18n::t(
+                        "完成至少一盘后，这里显示各引擎 Elo 差、置信区间、逐对交手统计与 SPRT 判定。",
+                        "After at least one game, Elo difference, confidence intervals, head-to-head results and SPRT decisions appear here.",
+                    ))
+                    .size(11.0)
+                    .color(p.muted),
+                );
+                return;
+            };
+            if stats.engines.is_empty() {
+                return;
+            }
+            ui.add_space(4.0);
+            egui::Grid::new("stats_engines_grid")
+                .striped(true)
+                .num_columns(5)
+                .spacing([12.0, 4.0])
+                .show(ui, |ui| {
+                    for header in [
+                        i18n::t("引擎", "Engine"),
+                        i18n::t("场/胜/和/负", "G/W/D/L"),
+                        i18n::t("得分率", "Score"),
+                        i18n::t("Elo 差", "Elo diff"),
+                        i18n::t("LOS", "LOS"),
+                    ] {
+                        ui.label(RichText::new(header).size(10.8).color(p.muted));
+                    }
+                    ui.end_row();
+                    for engine in &stats.engines {
+                        ui.label(
+                            RichText::new(&engine.name)
+                                .size(11.5)
+                                .strong()
+                                .color(p.text),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "{}/{}/{}/{}",
+                                engine.games, engine.wins, engine.draws, engine.losses
+                            ))
+                            .size(11.0)
+                            .monospace()
+                            .color(p.text_soft),
+                        );
+                        ui.label(
+                            RichText::new(format!("{:.1}%", engine.score_rate * 100.0))
+                                .size(11.0)
+                                .monospace()
+                                .color(p.text_soft),
+                        );
+                        let elo_text = match (engine.elo, engine.elo_low, engine.elo_high) {
+                            (Some(elo), Some(lo), Some(hi)) => format!(
+                                "{elo:+.1}  [{lo:+.1}, {hi:+.1}]  ±{:.1}",
+                                engine.elo_error.unwrap_or((hi - lo) * 0.5)
+                            ),
+                            (Some(elo), _, _) => format!("{elo:+.1}  (区间超出 ±∞)"),
+                            _ => "±∞（全胜/全负）".to_string(),
+                        };
+                        ui.label(
+                            RichText::new(elo_text)
+                                .size(11.0)
+                                .monospace()
+                                .color(if engine.elo.unwrap_or(0.0) >= 0.0 {
+                                    p.jade
+                                } else {
+                                    p.red_soft
+                                }),
+                        );
+                        ui.label(
+                            RichText::new(format!("{:.1}%", engine.los))
+                                .size(11.0)
+                                .monospace()
+                                .color(p.text_soft),
+                        );
+                        ui.end_row();
+                    }
+                });
+            if !stats.pairs.is_empty() {
+                ui.add_space(5.0);
+                ui.label(
+                    RichText::new(i18n::t("逐对交手（a 视角）", "Head-to-head (from a's view)"))
+                        .size(11.5)
+                        .strong()
+                        .color(p.text_soft),
+                );
+                for pair in &stats.pairs {
+                    let elo = match (pair.elo, pair.elo_low, pair.elo_high) {
+                        (Some(elo), Some(lo), Some(hi)) => {
+                            format!("{elo:+.1} [{lo:+.1}, {hi:+.1}]")
+                        }
+                        (Some(elo), _, _) => format!("{elo:+.1}"),
+                        _ => "±∞".into(),
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "{} vs {}：{}/{} 盘  a 胜{} 和{} 负{}  得分 {:.1}%  Elo {}  LOS {:.1}%",
+                            pair.a_name,
+                            pair.b_name,
+                            pair.games,
+                            pair.games,
+                            pair.a_wins,
+                            pair.draws,
+                            pair.b_wins,
+                            pair.a_score_rate * 100.0,
+                            elo,
+                            pair.los
+                        ))
+                        .size(11.0)
+                        .color(p.text_soft),
+                    );
+                }
+            }
+            if let Some(sprt) = &stats.sprt {
+                ui.add_space(5.0);
+                let (label, color) = match sprt.decision {
+                    crate::stats::SprtDecision::Continue => (
+                        i18n::t("继续对局", "Continue playing"),
+                        p.text_soft,
+                    ),
+                    crate::stats::SprtDecision::AcceptH0 => (
+                        i18n::t("接受 H0（无显著优势）", "Accept H0 (no significant advantage)"),
+                        p.amber,
+                    ),
+                    crate::stats::SprtDecision::AcceptH1 => (
+                        i18n::t("接受 H1（显著优势）", "Accept H1 (significant advantage)"),
+                        p.jade,
+                    ),
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "SPRT：ELO0={:.1}  ELO1={:.1}  α={:.2}  β={:.2}  LLR={:+.3}  边界 [{:.3}, {:.3}]  → {}",
+                        sprt.elo0, sprt.elo1, sprt.alpha, sprt.beta, sprt.llr, sprt.lower, sprt.upper, label
+                    ))
+                    .size(11.0)
+                    .monospace()
+                    .color(color),
+                );
+            }
+        });
+    }
+
+    /// 批量统计设置：置信水平与 SPRT 参数（对局运行中不显示，避免中途改假设）。
+    fn stats_settings_ui(&mut self, ui: &mut Ui) {
+        let p = theme::p();
+        let mut game = self.config.game.clone();
+        let mut changed = false;
+        ui.separator();
+        ui.add_space(3.0);
+        ui.horizontal_wrapped(|ui| {
+            field_label(ui, i18n::t("置信水平", "Confidence"), |ui| {
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut game.confidence)
+                            .range(0.5..=0.999)
+                            .speed(0.005)
+                            .fixed_decimals(3),
+                    )
+                    .on_hover_text(i18n::t(
+                        "Elo 置信区间使用的置信水平（默认 0.95 即 95%）",
+                        "Confidence level for Elo intervals (0.95 = 95%)",
+                    ))
+                    .changed();
+            });
+            changed |= ui
+                .checkbox(&mut game.sprt.enabled, i18n::t("启用 SPRT 提前停止", "Enable SPRT early stop"))
+                .on_hover_text(i18n::t(
+                    "恰好两个引擎时，LLR 越过下界/上界就提前结束整场对战",
+                    "With exactly two engines, stop the whole match early once LLR crosses a boundary",
+                ))
+                .changed();
+            if game.sprt.enabled {
+                field_label(ui, "ELO0", |ui| {
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut game.sprt.elo0).range(-1000.0..=1000.0).speed(0.5))
+                        .changed();
+                });
+                field_label(ui, "ELO1", |ui| {
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut game.sprt.elo1).range(-1000.0..=1000.0).speed(0.5))
+                        .changed();
+                });
+                field_label(ui, "α", |ui| {
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut game.sprt.alpha)
+                                .range(0.000_001..=0.2)
+                                .speed(0.005)
+                                .fixed_decimals(3),
+                        )
+                        .changed();
+                });
+                field_label(ui, "β", |ui| {
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut game.sprt.beta)
+                                .range(0.000_001..=0.2)
+                                .speed(0.005)
+                                .fixed_decimals(3),
+                        )
+                        .changed();
+                });
+            }
+        });
+        ui.label(
+            RichText::new(i18n::t(
+                "Elo 以 50% 为基准，正值为相对对手有优势；全胜/全负时置信区间显示 ±∞。SPRT 仅恰好两个引擎时可用。",
+                "Elo is relative to 50% and positive favors the engine; all wins/losses show ±∞. SPRT requires exactly two engines.",
+            ))
+            .size(10.5)
+            .color(p.muted),
+        );
+        if changed {
+            if let Err(error) = game.sprt.validate() {
+                self.set_notice(error, true);
+            } else if game.sprt.enabled && self.config.selected.len() != 2 {
+                self.set_notice(
+                    i18n::t(
+                        "SPRT 仅在恰好选中两个引擎时可用；请先调整已选引擎。",
+                        "SPRT requires exactly two selected engines; adjust your selection first.",
+                    ),
+                    true,
+                );
+            } else {
+                self.config.game = game;
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// 画一张评估曲线：横轴步数，纵轴为红方视角评分（兵卒/百分）。正值为红优，负值为黑优。
+    pub(super) fn draw_evaluation_chart(ui: &mut Ui, points: Vec<crate::events::EvaluationPoint>) {
+        if points.is_empty() {
+            return;
+        }
+        let p = theme::p();
+        let desired = Vec2::new(ui.available_width().max(240.0), 150.0);
+        let (rect, response) = ui.allocate_exact_size(desired, Sense::hover());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, egui::CornerRadius::same(8), p.panel_alt);
+        let plot = egui::Rect::from_min_max(
+            rect.min + Vec2::new(10.0, 8.0),
+            rect.max - Vec2::new(10.0, 8.0),
+        );
+        let mid_y = plot.center().y;
+        painter.line_segment(
+            [
+                egui::pos2(plot.left(), mid_y),
+                egui::pos2(plot.right(), mid_y),
+            ],
+            Stroke::new(1.0_f32, p.border_hi),
+        );
+        let max_abs = points
+            .iter()
+            .map(|pt| pt.plot_value().abs())
+            .fold(50.0_f64, f64::max)
+            .max(100.0);
+        let max_ply = points.iter().map(|pt| pt.ply).max().unwrap_or(1).max(1) as f32;
+        let x_for = |ply: f32| plot.left() + plot.width() * (ply / max_ply);
+        let y_for = |value: f64| {
+            let frac = (value / max_abs).clamp(-1.0, 1.0) as f32;
+            mid_y - frac * (plot.height() * 0.46)
+        };
+        // 红优区域淡红/黑优区域淡绿底色条，让方向更直观。
+        let positive = egui::Rect::from_min_max(
+            egui::pos2(plot.left(), plot.top()),
+            egui::pos2(plot.right(), mid_y),
+        );
+        painter.rect_filled(
+            positive,
+            egui::CornerRadius::same(3),
+            p.red_dim.gamma_multiply(0.35),
+        );
+        let mut line: Vec<egui::Pos2> = Vec::new();
+        for point in &points {
+            let x = x_for(point.ply as f32);
+            let y = y_for(point.plot_value());
+            if let Some(prev) = line.last() {
+                painter.line_segment([*prev, egui::pos2(x, y)], Stroke::new(1.8_f32, p.jade));
+            }
+            line.push(egui::pos2(x, y));
+        }
+        for point in &points {
+            let x = x_for(point.ply as f32);
+            let y = y_for(point.plot_value());
+            let color = if point.plot_value() >= 0.0 {
+                p.red_soft
+            } else {
+                p.jade
+            };
+            painter.circle_filled(egui::pos2(x, y), 2.6, color);
+        }
+        painter.text(
+            egui::pos2(plot.left() + 4.0, plot.top() + 2.0),
+            Align2::LEFT_TOP,
+            format!("红优 +{:.1}", max_abs / 100.0),
+            FontId::monospace(9.5),
+            p.red_soft,
+        );
+        painter.text(
+            egui::pos2(plot.left() + 4.0, plot.bottom() - 2.0),
+            Align2::LEFT_BOTTOM,
+            format!("黑优 -{:.1}", max_abs / 100.0),
+            FontId::monospace(9.5),
+            p.jade,
+        );
+        painter.text(
+            egui::pos2(plot.right() - 4.0, plot.bottom() - 2.0),
+            Align2::RIGHT_BOTTOM,
+            i18n::pick(
+                format!("第 {} 步", max_ply as u32),
+                format!("ply {}", max_ply as u32),
+            ),
+            FontId::monospace(9.5),
+            p.faint,
+        );
+        // 悬停查看某一步的评估与最佳着法。
+        if let Some(pointer) = response.hover_pos() {
+            let ply = (((pointer.x - plot.left()) / plot.width().max(1.0)) * max_ply)
+                .round()
+                .clamp(1.0, max_ply) as u32;
+            if let Some(point) = points.iter().min_by_key(|pt| pt.ply.abs_diff(ply)) {
+                let best = point
+                    .best_notation
+                    .clone()
+                    .or_else(|| point.best_move.clone())
+                    .unwrap_or_default();
+                response.clone().on_hover_text(format!(
+                    "第 {} 步 · {} · 最佳：{}",
+                    point.ply,
+                    point.display(),
+                    if best.is_empty() {
+                        "—"
+                    } else {
+                        best.as_str()
+                    }
+                ));
+            }
+        }
+    }
+
+    fn diagnostics_module(&mut self, ui: &mut Ui) {
+        let p = theme::p();
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(i18n::t("引擎日志与诊断", "Engine logs & diagnostics"))
+                        .size(15.0)
+                        .strong()
+                        .color(p.text),
+                );
+                let logs_dir = crate::engine_log::logs_dir(&self.config.resolved_output_dir(&self.base_dir));
+                if ui.small_button(i18n::t("打开日志目录", "Open logs folder")).clicked() {
+                    self.open_directory(&logs_dir);
+                }
+            });
+            ui.label(
+                RichText::new(i18n::t(
+                    "每盘每个引擎的原始通信日志保存在 输出目录/logs；超时、异常退出或非法着时在 logs/crashes 写入崩溃诊断。",
+                    "Raw per-engine communication logs are written to <output>/logs; timeouts, crashes or illegal moves also produce a crash report in logs/crashes.",
+                ))
+                .size(10.8)
+                .color(p.muted),
+            );
+            if self.engine_diagnostics.is_empty() {
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new(i18n::t(
+                        "尚无日志。开始对战后会显示每个引擎的日志文件。",
+                        "No logs yet. Engine log files appear here once a match starts.",
+                    ))
+                    .size(11.0)
+                    .color(p.muted),
+                );
+                return;
+            }
+            ui.add_space(4.0);
+            let diagnostics: Vec<EngineDiagnosticView> =
+                self.engine_diagnostics.iter().rev().cloned().collect();
+            let mut open_file: Option<String> = None;
+            for item in &diagnostics {
+                egui::Frame::new()
+                    .fill(if item.crash_path.is_some() {
+                        p.red_dim
+                    } else {
+                        p.panel_alt
+                    })
+                    .corner_radius(7.0)
+                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "#{} {} · {}",
+                                    item.game,
+                                    i18n::pick(
+                                        if item.side == Color::Red { "红" } else { "黑" }.to_string(),
+                                        if item.side == Color::Red { "Red" } else { "Black" }.to_string()
+                                    ),
+                                    item.name
+                                ))
+                                .size(11.2)
+                                .strong()
+                                .color(p.text),
+                            );
+                            if item.crash_path.is_some() {
+                                ui.label(
+                                    RichText::new(i18n::t("崩溃诊断", "Crash report"))
+                                        .size(10.5)
+                                        .strong()
+                                        .color(p.red_soft),
+                                );
+                            }
+                        });
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&item.summary).size(10.8).color(p.text_soft),
+                            )
+                            .wrap(),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.small_button(i18n::t("打开日志", "Open log")).clicked() {
+                                open_file = Some(item.log_path.clone());
+                            }
+                            if let Some(crash) = &item.crash_path {
+                                if ui.small_button(i18n::t("打开崩溃报告", "Open crash report")).clicked() {
+                                    open_file = Some(crash.clone());
+                                }
+                            }
+                        });
+                        if !item.tail.is_empty() {
+                            let tail = item.tail.iter().rev().take(6).cloned().collect::<Vec<_>>().join("\n");
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(tail)
+                                        .font(FontId::monospace(9.8))
+                                        .color(p.faint),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    });
+                ui.add_space(4.0);
+            }
+            if let Some(path) = open_file {
+                self.open_file_path(Path::new(&path));
+            }
+        });
+    }
 }
 
 fn zone_label(zone: ModuleZone) -> &'static str {
@@ -2814,4 +3467,18 @@ fn zone_label(zone: ModuleZone) -> &'static str {
         ModuleZone::Main => i18n::t("主区域", "Main"),
         ModuleZone::Right => i18n::t("右侧栏", "Right"),
     }
+}
+
+/// 在评估序列中找出相邻两点评分变化（以兵/百分计）最大的一处，返回其 ply。
+pub(super) fn biggest_evaluation_swing(
+    points: &[crate::events::EvaluationPoint],
+) -> Option<(u32, f64)> {
+    let mut best: Option<(u32, f64)> = None;
+    for pair in points.windows(2) {
+        let swing = (pair[1].plot_value() - pair[0].plot_value()).abs() / 100.0;
+        if best.map_or(true, |(_, current)| swing > current) {
+            best = Some((pair[1].ply, swing));
+        }
+    }
+    best
 }

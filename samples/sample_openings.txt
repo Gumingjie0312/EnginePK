@@ -1,0 +1,7 @@
+# EnginePK 示例开局库：每行一个 FEN（可跟 # 名称），或 moves 着法序列（从标准初始局面）
+# 用法：在“对战”菜单选择开局库并填入本文件路径，或 CLI 加 --opening-book samples/sample_openings.txt
+moves h2e2 h9g7 # 中炮对屏风马
+moves h2e2 b9c7 # 中炮对反宫马
+moves b0c2 h9g7 # 起马局
+moves a0a1 h9g7 # 车九进一
+moves c3c4 c6c5 # 进兵局
