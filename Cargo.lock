@@ -890,6 +890,7 @@ dependencies = [
  "chrono",
  "clap",
  "eframe",
+ "png",
  "rfd",
  "serde",
  "serde_json",

@@ -36,7 +36,7 @@ SOFTWARE.
 
 ## Rust crates
 
-构建时使用的 crates 列表与版本由 `Cargo.lock` 固定，各 crate 遵循其自身 LICENSE（MIT/Apache-2.0/BSD 等）。主要直接依赖：`eframe`/`egui`（MIT OR Apache-2.0）、`clap`（MIT OR Apache-2.0）、`serde`/`serde_json`（MIT OR Apache-2.0）、`chrono`（MIT OR Apache-2.0）、`anyhow`（MIT OR Apache-2.0）、`rfd`（MIT，原生文件/文件夹对话框）、`ureq`（MIT OR Apache-2.0，纯 HTTP 客户端，用于请求中国象棋云库公开 API）。各 crate 的完整许可证随其源码分发，未在此逐一复制。
+构建时使用的 crates 列表与版本由 `Cargo.lock` 固定，各 crate 遵循其自身 LICENSE（MIT/Apache-2.0/BSD 等）。主要直接依赖：`eframe`/`egui`（MIT OR Apache-2.0）、`clap`（MIT OR Apache-2.0）、`serde`/`serde_json`（MIT OR Apache-2.0）、`chrono`（MIT OR Apache-2.0）、`anyhow`（MIT OR Apache-2.0）、`rfd`（MIT，原生文件/文件夹对话框）、`ureq`（MIT OR Apache-2.0，纯 HTTP 客户端，用于请求中国象棋云库公开 API）、`png`（MIT OR Apache-2.0，仅用于把内嵌的品牌图标 PNG 解码为 RGBA）。各 crate 的完整许可证随其源码分发，未在此逐一复制。
 
 ## 中国象棋云库
 

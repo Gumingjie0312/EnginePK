@@ -18,6 +18,7 @@ pub mod match_runner;
 pub mod record_view;
 pub mod schedule;
 pub mod session;
+pub mod thinking_arrow;
 pub mod update;
 pub mod variant;
 

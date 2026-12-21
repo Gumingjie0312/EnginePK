@@ -17,6 +17,7 @@ use crate::session::{
     recover_legacy_temp_records, resolve_record_dir, MatchSession, SessionCurrentGame,
     SessionGameRow, SessionMove, SessionStatus, SESSION_FILE_NAME, SESSION_SCHEMA_VERSION,
 };
+use crate::thinking_arrow::ThinkingArrow;
 use crate::update::UpdateInfo;
 use crate::variant::xiangqi::notation::piece_short_name;
 use crate::variant::xiangqi::{
@@ -161,6 +162,26 @@ struct ThoughtState {
     mode: EngineMode,
     last_depth: Option<u32>,
     last_score: Option<String>,
+    /// 引擎当前首选着（仅在确认是当前盘面、当前行棋方的合法着时显示）。
+    arrow: Option<ThinkingArrow>,
+    /// 首选着的中文纵线记谱（来自同一 `info` 的 `pv_notation[0]`）。
+    arrow_label: Option<String>,
+    arrow_depth: Option<u32>,
+}
+
+impl ThoughtState {
+    /// 清除思考箭头与附属标签；保留思考文本、深度、评分等历史记录。
+    fn clear_arrow(&mut self) {
+        self.arrow = None;
+        self.arrow_label = None;
+        self.arrow_depth = None;
+    }
+
+    /// 结束该引擎的思考状态并移除箭头。
+    fn stop_thinking(&mut self) {
+        self.mode = EngineMode::Idle;
+        self.clear_arrow();
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -476,8 +497,66 @@ fn thin_progress(ui: &mut Ui, fraction: f32) {
     }
 }
 
+/// 在棋盘上绘制引擎思考箭头。箭头按格子尺寸缩放：细杆 + 宽三角箭头 + 圆尾，
+/// 底层加一圈半透明阴影，保证在米白棋子、深色棋盘与浅色宣纸主题上都清晰可辨。
+fn paint_thinking_arrow(
+    painter: &egui::Painter,
+    from: egui::Pos2,
+    to: egui::Pos2,
+    cell: f32,
+    color: Color32,
+    dark_theme: bool,
+) {
+    let delta = to - from;
+    let distance = delta.length();
+    if distance < 1.0 || cell <= 0.0 {
+        return;
+    }
+    let dir = delta / distance;
+    let perp = Vec2::new(-dir.y, dir.x);
+    let tip = to;
+    let head_len = (distance * 0.46).clamp(cell * 0.30, cell * 0.48);
+    let head_half = cell * 0.235;
+    let shaft_half = cell * 0.085;
+    let tail = from;
+    let base = tip - dir * head_len;
+    let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 222);
+    let shadow = if dark_theme {
+        Color32::from_rgba_unmultiplied(4, 8, 9, 150)
+    } else {
+        Color32::from_rgba_unmultiplied(48, 35, 20, 115)
+    };
+    // 阴影：线段与放大的三角头分别描边，比单独偏移整个形状更均匀。
+    let shadow_extra = cell * 0.05;
+    painter.line_segment(
+        [tail, base],
+        Stroke::new(shaft_half * 2.0 + shadow_extra * 2.0, shadow),
+    );
+    let grow = shadow_extra;
+    let shadow_head = vec![
+        tip + dir * grow,
+        base + perp * (head_half + grow) - dir * grow,
+        base - perp * (head_half + grow) - dir * grow,
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        shadow_head,
+        shadow,
+        Stroke::NONE,
+    ));
+    // 箭杆、圆润的尾部与箭头本体。
+    painter.line_segment([tail, base], Stroke::new(shaft_half * 2.0, fill));
+    painter.circle_filled(tail, shaft_half, fill);
+    painter.add(egui::Shape::convex_polygon(
+        vec![tip, base + perp * head_half, base - perp * head_half],
+        fill,
+        Stroke::NONE,
+    ));
+}
+
 pub struct GuiApp {
     ctx: egui::Context,
+    /// 真实 `assets/icon.png` 解码后的品牌纹理（顶栏标志、关于区使用）。
+    icon_texture: egui::TextureHandle,
     config_path: PathBuf,
     base_dir: PathBuf,
     cli_path: PathBuf,
@@ -632,8 +711,16 @@ impl GuiApp {
             .unwrap_or_else(|_| XiangqiPosition::default());
         let total_games = config.game.total_games;
         let session_path = base_dir.join(SESSION_FILE_NAME);
+        let brand_image =
+            super::icon::color_image().expect("内置 assets/icon.png 必须是可解码的 RGBA PNG");
+        let icon_texture = cc.egui_ctx.load_texture(
+            "enginepk_brand_icon",
+            brand_image,
+            egui::TextureOptions::LINEAR,
+        );
         let mut app = Self {
             ctx: cc.egui_ctx.clone(),
+            icon_texture,
             config_path,
             base_dir,
             cli_path,
@@ -1069,13 +1156,14 @@ impl GuiApp {
                 if next == Phase::Paused {
                     // CLI 在进入暂停前会发送 stop 并消费旧 bestmove，不会再有显式的
                     // “思考结束”info 行；界面在此把两方状态统一标为等待。
-                    self.thoughts[0].mode = EngineMode::Idle;
-                    self.thoughts[1].mode = EngineMode::Idle;
+                    for thought in &mut self.thoughts {
+                        thought.stop_thinking();
+                    }
                 }
                 if matches!(next, Phase::Stopping | Phase::Finished) {
                     self.pause_requested_ui = false;
                     for thought in &mut self.thoughts {
-                        thought.mode = EngineMode::Idle;
+                        thought.stop_thinking();
                     }
                 }
                 self.phase = next;
@@ -1142,9 +1230,19 @@ impl GuiApp {
             }
             MatchEvent::EngineReady { .. } => {}
             MatchEvent::TurnStart {
-                side, remaining_ms, ..
+                side,
+                remaining_ms,
+                ponderhit,
+                ..
             } => {
-                self.thoughts[side.index()].mode = EngineMode::Searching;
+                let thought = &mut self.thoughts[side.index()];
+                // ponderhit 时引擎之前针对“实际走出的这步”计算的箭头仍然有效；
+                // 其余新回合从空箭头开始，等新搜索的 info 到达后再绘制。
+                let promote_ponder_arrow = ponderhit && thought.mode == EngineMode::Pondering;
+                thought.mode = EngineMode::Searching;
+                if !promote_ponder_arrow {
+                    thought.clear_arrow();
+                }
                 self.clocks[side.index()] = remaining_ms;
                 self.clock_anchor = Some(ClockAnchor {
                     side,
@@ -1158,6 +1256,7 @@ impl GuiApp {
                 raw,
                 summary,
                 info,
+                pv_notation,
                 ..
             } => {
                 let thought = &mut self.thoughts[side.index()];
@@ -1170,8 +1269,23 @@ impl GuiApp {
                     if let Some(depth) = info.depth {
                         thought.last_depth = Some(depth);
                     }
-                    if let Some(score) = info.score {
-                        thought.last_score = Some(friendly_score(&score));
+                    if let Some(score) = &info.score {
+                        thought.last_score = Some(friendly_score(score));
+                    }
+                    // 只采用前台搜索的主变第一选（multipv 省略时约定为 1）。
+                    // 后台思考的 PV 基于预测局面，不能直接画到当前棋盘上。
+                    if !pondering
+                        && info.multipv.unwrap_or(1) == 1
+                        && !info.pv.is_empty()
+                        && self.board_position.side_to_move() == side
+                    {
+                        thought.arrow = ThinkingArrow::from_pv(&info.pv, &self.board_position);
+                        if thought.arrow.is_some() {
+                            thought.arrow_label = pv_notation.first().cloned();
+                            thought.arrow_depth = info.depth.or(thought.last_depth);
+                        } else {
+                            thought.clear_arrow();
+                        }
                     }
                 }
                 if thought.lines.len() >= THOUGHT_LIMIT {
@@ -1194,7 +1308,7 @@ impl GuiApp {
                 check,
                 ..
             } => {
-                self.thoughts[side.index()].mode = EngineMode::Idle;
+                self.thoughts[side.index()].stop_thinking();
                 self.clocks[side.index()] = remaining_ms;
                 self.clock_anchor = None;
                 self.last_moves.push(MoveChip {
@@ -1219,8 +1333,9 @@ impl GuiApp {
                 remaining_ms,
                 ..
             } => {
-                self.thoughts[0].mode = EngineMode::Idle;
-                self.thoughts[1].mode = EngineMode::Idle;
+                for thought in &mut self.thoughts {
+                    thought.stop_thinking();
+                }
                 self.clocks = remaining_ms;
                 self.clock_anchor = None;
                 self.pause_requested_ui = false;
@@ -1309,8 +1424,9 @@ impl GuiApp {
                 self.elapsed_ms = elapsed_ms;
                 self.pause_requested_ui = false;
                 self.clock_anchor = None;
-                self.thoughts[0].mode = EngineMode::Idle;
-                self.thoughts[1].mode = EngineMode::Idle;
+                for thought in &mut self.thoughts {
+                    thought.stop_thinking();
+                }
                 if let Some(session) = self.session.as_mut() {
                     session.status = if aborted || finished_games < session.total_games {
                         SessionStatus::Active
@@ -1467,8 +1583,9 @@ impl GuiApp {
             self.phase = Phase::Idle;
             self.pause_requested_ui = false;
             self.clock_anchor = None;
-            self.thoughts[0].mode = EngineMode::Idle;
-            self.thoughts[1].mode = EngineMode::Idle;
+            for thought in &mut self.thoughts {
+                thought.stop_thinking();
+            }
             let suffix = self
                 .last_diag
                 .iter()
@@ -2340,6 +2457,21 @@ impl GuiApp {
         }
     }
 
+    /// 当前应显示在棋盘上的引擎思考箭头：只有真正处于前台搜索、且首选着
+    /// 仍然是当前盘面合法着法的那一方才有箭头。后台思考的预测局面不直接显示。
+    fn visible_thinking_arrow(&self) -> Option<ThinkingArrow> {
+        if !matches!(self.phase, Phase::Running | Phase::Pausing) {
+            return None;
+        }
+        let side = self.board_position.side_to_move();
+        let thought = &self.thoughts[side.index()];
+        if thought.mode != EngineMode::Searching {
+            return None;
+        }
+        let arrow = thought.arrow?;
+        arrow.is_legal_in(&self.board_position).then_some(arrow)
+    }
+
     fn draw_board_canvas(&self, ui: &mut Ui) -> (Option<u8>, Option<u8>) {
         Self::draw_board_canvas_inner(
             ui,
@@ -2347,14 +2479,15 @@ impl GuiApp {
             self.board_selected,
             &self.board_legal_targets,
             self.board_last_move,
+            self.visible_thinking_arrow(),
             true,
             42.0,
         )
     }
 
     /// 在 `ui` 中绘制中国象棋棋盘。`position` 为要显示的局面；`selected`、
-    /// `legal_targets` 与 `last_move` 控制高亮；`allow_input == false` 时只读
-    /// （棋谱预览窗口使用，不影响主棋盘状态）。
+    /// `legal_targets` 与 `last_move` 控制高亮，`thinking_arrow` 为引擎当前首选着
+    /// 箭头；`allow_input == false` 时只读（棋谱预览窗口使用，不影响主棋盘状态）。
     #[allow(clippy::too_many_arguments)]
     fn draw_board_canvas_inner(
         ui: &mut Ui,
@@ -2362,6 +2495,7 @@ impl GuiApp {
         selected: Option<u8>,
         legal_targets: &[u8],
         last_move: Option<(u8, u8)>,
+        thinking_arrow: Option<ThinkingArrow>,
         allow_input: bool,
         max_cell: f32,
     ) -> (Option<u8>, Option<u8>) {
@@ -2568,6 +2702,17 @@ impl GuiApp {
                     );
                 }
             }
+        }
+        // 引擎正在前台搜索时，把主变第一选画成半透明箭头，叠在棋子上方仍能看清。
+        if let Some(arrow) = thinking_arrow {
+            paint_thinking_arrow(
+                &painter,
+                point(file_of(arrow.from), rank_of(arrow.from)),
+                point(file_of(arrow.to), rank_of(arrow.to)),
+                size,
+                palette.jade,
+                palette.dark,
+            );
         }
         let square_at = |position: egui::Pos2| -> Option<u8> {
             let file = ((position.x - origin.x) / size).round() as i32;
@@ -4047,7 +4192,8 @@ fn render_custom_option(
 }
 
 pub fn run_gui() -> eframe::Result<()> {
-    let icon = make_icon();
+    // 窗口/任务栏图标与界面品牌标志来自同一份真实 PNG 资产。
+    let icon = super::icon::window_icon();
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("EnginePK · 机斗 · 中国象棋引擎对战")
@@ -4061,65 +4207,4 @@ pub fn run_gui() -> eframe::Result<()> {
         native_options,
         Box::new(|cc| Ok(Box::new(GuiApp::new(cc)))),
     )
-}
-
-fn make_icon() -> egui::IconData {
-    // 极简图标：一块圆角玉色底，只保留一个象牙色棋子圆环和中心金点。
-    // 背景/圆环/金点三层（透明圆角外区域），没有文字或渐变噪点。
-    const SIZE: usize = 128;
-    fn rounded_square_distance(px: f32, py: f32) -> f32 {
-        let half = 57.0_f32;
-        let radius = 28.0_f32;
-        let qx = (px - 64.0).abs() - (half - radius);
-        let qy = (py - 64.0).abs() - (half - radius);
-        let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
-        outside + qx.max(qy).min(0.0) - radius
-    }
-    fn shade(px: f32, py: f32) -> [u8; 4] {
-        if rounded_square_distance(px, py) > 0.0 {
-            return [0, 0, 0, 0];
-        }
-        let center_dist = ((px - 64.0).powi(2) + (py - 64.0).powi(2)).sqrt();
-        if center_dist <= 7.0 {
-            return [246, 200, 95, 255]; // 金点：唯一焦点
-        }
-        if (25.5..=35.5).contains(&center_dist) {
-            return [246, 241, 227, 255]; // 象牙色棋子圆环
-        }
-        // 玉色底（上下轻微深浅，仍只有一个色相）
-        let t = (py / SIZE as f32).clamp(0.0, 1.0);
-        [
-            (30.0 + (18.0 - 30.0) * t) as u8,
-            (184.0 + (148.0 - 184.0) * t) as u8,
-            (148.0 + (116.0 - 148.0) * t) as u8,
-            255,
-        ]
-    }
-    let mut rgba = vec![0u8; SIZE * SIZE * 4];
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let mut sum = [0u32; 4];
-            for sy in 0..4 {
-                for sx in 0..4 {
-                    let sample = shade(
-                        x as f32 + (sx as f32 + 0.5) / 4.0,
-                        y as f32 + (sy as f32 + 0.5) / 4.0,
-                    );
-                    for c in 0..4 {
-                        sum[c] += sample[c] as u32;
-                    }
-                }
-            }
-            let i = (y * SIZE + x) * 4;
-            for c in 0..4 {
-                // 透明像素的 RGB 保持 0；着色按覆盖样本平均。
-                rgba[i + c] = (sum[c] / 16) as u8;
-            }
-        }
-    }
-    egui::IconData {
-        rgba,
-        width: SIZE as u32,
-        height: SIZE as u32,
-    }
 }

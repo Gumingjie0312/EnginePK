@@ -51,15 +51,13 @@ impl GuiApp {
         ui.horizontal(|ui| {
             // EnginePK 品牌直接放在设置栏内；上方不再有单独的标题/品牌行。
             let (mark_rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-            ui.painter()
-                .rect_filled(mark_rect, egui::CornerRadius::same(7), p.jade);
-            ui.painter().circle_stroke(
-                mark_rect.center(),
-                7.0,
-                Stroke::new(1.8_f32, Color32::from_rgb(246, 241, 227)),
+            // 直接绘制随程序嵌入的 assets/icon.png，而不是另画一套近似矢量图。
+            ui.painter().image(
+                self.icon_texture.id(),
+                mark_rect,
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
             );
-            ui.painter()
-                .circle_filled(mark_rect.center(), 2.5, Color32::from_rgb(246, 200, 95));
             ui.add_space(2.0);
             ui.label(RichText::new("EnginePK").size(17.0).strong().color(p.text));
             ui.add_space(4.0);
@@ -227,8 +225,9 @@ impl GuiApp {
             if self.send_control("stop") {
                 self.pause_requested_ui = false;
                 self.phase = Phase::Stopping;
-                self.thoughts[0].mode = EngineMode::Idle;
-                self.thoughts[1].mode = EngineMode::Idle;
+                for thought in &mut self.thoughts {
+                    thought.stop_thinking();
+                }
                 if let Some(run) = self.running.as_mut() {
                     run.stop_sent_at = Some(Instant::now());
                 }
@@ -1051,12 +1050,29 @@ impl GuiApp {
     /// 更新请求在后台线程发往 api.github.com（不阻塞 UI）；只查询与展示，不自动下载/安装。
     fn about_and_update_section(&mut self, ui: &mut Ui) {
         let p = theme::p();
-        ui.label(
-            RichText::new(i18n::t("关于与更新", "About & Updates"))
-                .size(11.5)
-                .strong()
-                .color(p.text_soft),
-        );
+        ui.horizontal(|ui| {
+            let (brand_rect, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+            ui.painter().image(
+                self.icon_texture.id(),
+                brand_rect,
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new(i18n::t("关于与更新", "About & Updates"))
+                        .size(11.5)
+                        .strong()
+                        .color(p.text_soft),
+                );
+                ui.label(
+                    RichText::new(i18n::t("EnginePK · 机斗", "EnginePK"))
+                        .size(11.5)
+                        .strong()
+                        .color(p.text),
+                );
+            });
+        });
         ui.add_space(3.0);
         ui.horizontal_wrapped(|ui| {
             ui.label(
@@ -1797,6 +1813,37 @@ impl GuiApp {
                                 .color(p.red_soft),
                         );
                     }
+                }
+                if let Some(arrow) = self.visible_thinking_arrow() {
+                    let thought = &self.thoughts[side.index()];
+                    let step = thought
+                        .arrow_label
+                        .as_deref()
+                        .filter(|label| !label.trim().is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| arrow.uci());
+                    let detail = thought
+                        .arrow_depth
+                        .map(|depth| i18n::pick(format!(" · 深度 {depth}"), format!(" · depth {depth}")))
+                        .unwrap_or_default();
+                    egui::Frame::new()
+                        .fill(p.jade_dark)
+                        .corner_radius(9.0)
+                        .inner_margin(egui::Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(i18n::pick(
+                                    format!("思考箭头：{step}{detail}"),
+                                    format!("Thinking arrow: {step}{detail}"),
+                                ))
+                                .size(10.5)
+                                .color(p.jade),
+                            )
+                            .on_hover_text(i18n::t(
+                                "箭头指向引擎前台搜索主变的首选着；后台思考时不会在真实棋盘上误画预测着法",
+                                "The arrow points to the engine's top foreground PV move; pondering predictions are not drawn on the real board",
+                            ));
+                        });
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if locked {
@@ -2559,7 +2606,16 @@ impl GuiApp {
             let board_width = ui.available_width();
             ui.horizontal(|ui| {
                 ui.add_space(((board_width - 400.0) * 0.5).max(0.0));
-                Self::draw_board_canvas_inner(ui, position, None, &[], last_move, false, 34.0);
+                Self::draw_board_canvas_inner(
+                    ui,
+                    position,
+                    None,
+                    &[],
+                    last_move,
+                    None,
+                    false,
+                    34.0,
+                );
             });
             ui.add_space(4.0);
             // 回放控制
