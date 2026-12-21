@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to create (for example v0.3.0)'
+        description: 'Release tag to create (for example v1.0.0)'
         required: true
-        default: 'v0.3.0'
+        default: 'v1.0.0'
         type: string
 
 permissions:
@@ -34,32 +34,32 @@ jobs:
             os: windows-latest
             target: x86_64-pc-windows-msvc
             suffix: .exe
-            archive: enginepk-0.3.0-windows-x64.zip
+            archive: enginepk-1.0.0-windows-x64.zip
           - name: windows-arm64
             os: windows-11-arm
             target: aarch64-pc-windows-msvc
             suffix: .exe
-            archive: enginepk-0.3.0-windows-arm64.zip
+            archive: enginepk-1.0.0-windows-arm64.zip
           - name: linux-x64
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             suffix: ''
-            archive: enginepk-0.3.0-linux-x64.tar.gz
+            archive: enginepk-1.0.0-linux-x64.tar.gz
           - name: linux-arm64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             suffix: ''
-            archive: enginepk-0.3.0-linux-arm64.tar.gz
+            archive: enginepk-1.0.0-linux-arm64.tar.gz
           - name: macos-arm64
             os: macos-latest
             target: aarch64-apple-darwin
             suffix: ''
-            archive: enginepk-0.3.0-macos-arm64.tar.gz
+            archive: enginepk-1.0.0-macos-arm64.tar.gz
           - name: macos-x64
             os: macos-latest
             target: x86_64-apple-darwin
             suffix: ''
-            archive: enginepk-0.3.0-macos-x64.tar.gz
+            archive: enginepk-1.0.0-macos-x64.tar.gz
 
     steps:
       - name: Check out source
@@ -145,27 +145,26 @@ jobs:
           prerelease: false
           generate_release_notes: true
           body: |
-            ## EnginePK 0.3.0
+            ## EnginePK 1.0.0
 
-            新增 **版本显示** 与 **检查更新**（数据源：GitHub Releases）。
+            EnginePK（机斗）**1.0.0 正式版**：原生窗口 + 独立 CLI 的中国象棋 UCI 引擎对战器。
 
-            ### 0.3.0 新增
+            ### 1.0.0 新增
 
-            - 顶栏显示当前版本号（`v0.3.0`）；“系统 → 关于与更新”显示版本、仓库链接与更新检查结果。
-            - “检查更新”：后台请求 GitHub Releases 最新正式版（api.github.com/repos/Gumingjie0312/EnginePK/releases/latest），按版本号比较；有新版时显示版本号、发布时间、说明摘要与“下载新版本 / 打开发布页面 / 复制下载链接”；已是最新或出错都有明确提示。只查询，不自动下载安装。
-            - CLI：`enginepk check-update [--json]`。
-            - 包含 0.2.0 的全部更新（引擎显示名称、续赛 `--resume`、棋谱预览、完整对局记录、棋谱目录修复等）。
+            - **棋盘引擎思考箭头**：对局中前台引擎的 `info ... pv` 主变第一选实时画在棋盘上——玉色半透明箭头（圆尾、宽箭头、描边阴影），适配墨玉/夜蓝/朱砂/宣纸四主题；棋盘标题同步显示“思考箭头：中文着法 · 深度 N”。只采用 `multipv 1`，绘制前校验仍是当前行棋方合法着法；后台思考的预测局面不误画，走子/暂停/停止/终局后立即清除旧箭头。
+            - **品牌图标全链路接入**：构建时直接嵌入 `assets/icon.png` 原图，窗口/任务栏图标、顶栏标志与“关于与更新”都使用同一份真实 PNG；多尺寸 `assets/icon.ico` 作为 Windows 可执行文件资源嵌入，资源管理器与快捷方式也显示品牌图标。
+            - 包含 0.3.0 的全部功能：版本显示与检查更新（GUI + `enginepk check-update`），以及 0.2.0 的引擎显示名称、续赛 `--resume`、棋谱预览、完整对局记录、棋谱目录修复、七套简化棋规、多语言界面、四主题、续下上次对局等。
 
             ### 下载 / Downloads
 
             | 平台 | 架构 | 文件 |
             |---|---|---|
-            | Windows | x64 | `enginepk-0.3.0-windows-x64.zip` |
-            | Windows | ARM64 | `enginepk-0.3.0-windows-arm64.zip` |
-            | Linux | x64 | `enginepk-0.3.0-linux-x64.tar.gz` |
-            | Linux | ARM64 | `enginepk-0.3.0-linux-arm64.tar.gz` |
-            | macOS | Apple Silicon | `enginepk-0.3.0-macos-arm64.tar.gz` |
-            | macOS | Intel | `enginepk-0.3.0-macos-x64.tar.gz` |
+            | Windows | x64 | `enginepk-1.0.0-windows-x64.zip` |
+            | Windows | ARM64 | `enginepk-1.0.0-windows-arm64.zip` |
+            | Linux | x64 | `enginepk-1.0.0-linux-x64.tar.gz` |
+            | Linux | ARM64 | `enginepk-1.0.0-linux-arm64.tar.gz` |
+            | macOS | Apple Silicon | `enginepk-1.0.0-macos-arm64.tar.gz` |
+            | macOS | Intel | `enginepk-1.0.0-macos-x64.tar.gz` |
 
             ### 使用 / Usage
 

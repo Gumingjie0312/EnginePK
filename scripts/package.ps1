@@ -40,9 +40,10 @@ if (Test-Path -LiteralPath (Join-Path $root 'assets')) {
 
 $release = Join-Path $root 'release'
 New-Item -ItemType Directory -Force -Path $release | Out-Null
-$zip = Join-Path $release 'enginepk-0.3.0-windows-x64.zip'
+$zip = Join-Path $release 'enginepk-1.0.0-windows-x64.zip'
 if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
 $oldNames = @(
+    'enginepk-0.3.0-windows-x64.zip',
     'enginepk-0.2.0-windows-x64.zip',
     'enginepk-0.1beta-windows-x64.zip',
     'enginepk-0.1.0-windows-x64.zip',

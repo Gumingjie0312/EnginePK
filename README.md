@@ -7,7 +7,7 @@
 **跨平台中国象棋 UCI 引擎对战器：原生窗口 + 独立 CLI。**  
 英文名 **EnginePK**，中文名 **机斗**；Rust 原生窗口（Windows / Linux / macOS），不内置任何引擎。
 
-> 当前版本 **0.3.0** · 更新记录见 [CHANGELOG.md](CHANGELOG.md) · 全功能测试报告见 [docs/TEST_REPORT.md](docs/TEST_REPORT.md)。
+> 当前版本 **1.0.0** · 更新记录见 [CHANGELOG.md](CHANGELOG.md) · 全功能测试报告见 [docs/TEST_REPORT.md](docs/TEST_REPORT.md)。
 
 ![EnginePK 主界面：单行设置栏、空引擎列表、象棋编号棋盘](docs/screenshots/gui-main.png)
 
@@ -21,7 +21,7 @@
 
 ![对局记录：完整着法可上下滚动，已完成对局逐条展开（含“查看”入口）](docs/screenshots/gui-history-list.png)
 
-![版本显示与检查更新：“系统 → 关于与更新”显示当前版本 v0.3.0，检查 GitHub Releases 后的结果](docs/screenshots/gui-update-check.png)
+![版本显示与检查更新：“系统 → 关于与更新”显示当前版本（此截图取自 v0.3.0），检查 GitHub Releases 后的结果](docs/screenshots/gui-update-check.png)
 
 ## 主要功能
 
@@ -36,7 +36,7 @@
 - **引擎显示名称可自定义**：添加引擎时填写的显示名称在探测完成后不会被引擎自报名称覆盖；引擎卡片上点“改名”可随时修改并保存到 `config.json`。
 - **主题与布局**：墨玉/夜蓝/朱砂/宣纸四主题、舒适/紧凑两密度；五个模块可独立开关并放到左栏/主区/右栏。左侧“引擎管理与参数”是**真正一体化的引擎卡片**：勾选某个引擎后，线程数、Hash、后台思考和全部 UCI 自带选项直接在该引擎卡片内部展开，不再有单独的“引擎参数”栏或下方重复卡片；默认把**对局记录、棋谱导入与云库**也放在左侧下方，右侧主区只保留对战控制台、棋盘、思考过程。仍可在“模块”菜单自由移动位置。
 - **多语言界面**：在“系统”菜单切换 **简体中文 / English / 日本語 / 한국어 / Tiếng Việt / ไทย / Русский**；核心界面词条已本地化，未覆盖的长说明在非中英语下回退英文。语言设置保存为 `ui.language`，切换即时生效并持久化；字体会自动加载系统中相应的 CJK/韩文/泰文/西里尔回退字体。
-- **版本显示与检查更新**：顶栏 EnginePK 标志旁显示当前版本号（如 `v0.3.0`）；“系统”菜单底部“关于与更新”显示当前版本与 [GitHub 仓库](https://github.com/Gumingjie0312/EnginePK) 链接。点“检查更新”会在后台请求 GitHub Releases（`api.github.com/repos/Gumingjie0312/EnginePK/releases/latest`），与当前版本按版本号比较：有新版时显示新版本号、发布时间、更新说明摘要，以及“下载新版本 / 打开发布页面 / 复制下载链接”；已是最新或网络出错都有明确提示。只查询，不会自动下载或安装。CLI 同名子命令：`enginepk check-update [--json]`。
+- **版本显示与检查更新**：顶栏 EnginePK 标志旁显示当前版本号（当前为 `v1.0.0`）；“系统”菜单底部“关于与更新”显示当前版本与 [GitHub 仓库](https://github.com/Gumingjie0312/EnginePK) 链接。点“检查更新”会在后台请求 GitHub Releases（`api.github.com/repos/Gumingjie0312/EnginePK/releases/latest`），与当前版本按版本号比较：有新版时显示新版本号、发布时间、更新说明摘要，以及“下载新版本 / 打开发布页面 / 复制下载链接”；已是最新或网络出错都有明确提示。只查询，不会自动下载或安装。CLI 同名子命令：`enginepk check-update [--json]`。
 - **新图标**：极简设计——圆角玉色底 + 一枚象牙色棋子圆环 + 一个金点，没有文字或多余装饰。程序不再临时手绘近似矢量图：构建时把 [`assets/icon.png`](assets/icon.png) 原图直接嵌入，窗口/任务栏图标、顶栏标志和“系统 → 关于与更新”都解码自这同一份 256×256 PNG；同时将其多尺寸版本 [`assets/icon.ico`](assets/icon.ico) 作为 Windows 可执行文件资源嵌入（资源管理器、快捷方式与任务栏显示品牌图标）。
 - **交互棋盘**：实况同步；空闲时合法点击走子、撤销、重置、自由摆棋/擦除；可把当前合法局面设为对战起始局面。
 - **导入与云库**：单个/多个/拖放导入 PGN（可多局）、JSON、FEN、TXT，加载初始/终局到棋盘；访问中国象棋云库，按红方视角分数差阈值筛选不平衡局面。
@@ -46,7 +46,7 @@
 
 ## 快速开始（Windows x64）
 
-1. 从 [GitHub Releases v0.3.0](https://github.com/Gumingjie0312/EnginePK/releases/tag/v0.3.0) 下载 `enginepk-0.3.0-windows-x64.zip`（Windows x64；或使用本地构建的 [`dist/`](dist/)）。
+1. 从 [GitHub Releases v1.0.0](https://github.com/Gumingjie0312/EnginePK/releases/tag/v1.0.0) 下载 `enginepk-1.0.0-windows-x64.zip`（Windows x64；或使用本地构建的 [`dist/`](dist/)）。
 2. 双击 `enginepk-gui.exe`。首次启动引擎列表为空；`enginepk-gui.exe` 与 `enginepk.exe` 请保持同目录。
 3. 点左侧“引擎管理与参数”面板中的“＋ 添加引擎”，选择你自备的中国象棋 **UCI** 引擎可执行文件并点“添加并探测”。至少添加/勾选 **2 个参赛档案** 后“开始对战”才启用；点亮某个引擎卡片后，线程数、Hash、后台思考和自带选项就在**这张卡片内部**直接展开。
 4. 顶部是**单行设置栏**：左起 `EnginePK` 与“引擎 / 对战 / 棋谱 / 棋盘 / 主题 / 模块 / 系统”菜单；右侧显示 **对局 已完成/总数**、**状态** 和 开始/暂停/继续/停止。设置面板不遮暗背景，可直接点其他菜单切换；面板内选项点击即时生效。
@@ -172,11 +172,11 @@ cargo build --release --bins
 
 ## GitHub Releases 自动发布
 
-`.github/workflows/release.yml` 在推送 `v*` 标签或手动 `workflow_dispatch` 时运行（手动可填 `v0.3.0`）：
+`.github/workflows/release.yml` 在推送 `v*` 标签或手动 `workflow_dispatch` 时运行（手动可填 `v1.0.0`）：
 
 1. 六个目标并行编译打包：Windows x64、Windows ARM64、Linux x64、Linux ARM64、macOS Apple Silicon、macOS Intel；Windows 为 `.zip`，Linux/macOS 为 `.tar.gz`，每个包都含双可执行文件、中英文 README、默认配置、图标、文档和示例。
 2. 三个原生宿主（Windows x64 / Linux x64 / macOS arm64）先跑完整 `cargo test --locked --all-targets`；其余目标原生编译或交叉编译。
-3. 构建完成后由 `softprops/action-gh-release` 自动创建 GitHub Release 并上传全部六个包。当前版本标签 **`v0.3.0`**（Cargo SemVer：`0.3.0`）；此前版本为 `v0.2.0` 与首个公开测试版 `v0.1beta`（`0.1.0-beta`）。
+3. 构建完成后由 `softprops/action-gh-release` 自动创建 GitHub Release 并上传全部六个包。当前版本标签 **`v1.0.0`**（Cargo SemVer：`1.0.0`）；此前版本为 `v0.3.0`、`v0.2.0` 与首个公开测试版 `v0.1beta`（`0.1.0-beta`）。
 4. 也可在 GitHub 仓库页面 Actions → Release → Run workflow 手动触发。Release 页：<https://github.com/Gumingjie0312/EnginePK/releases>。
 
 ## 边界与许可

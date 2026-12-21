@@ -7,7 +7,7 @@
 **Cross-platform Xiangqi (Chinese chess) UCI engine match runner: native window + standalone CLI.**  
 **EnginePK** is the English name and **机斗** is the Chinese name. Native Rust window for Windows / Linux / macOS. No engines are bundled.
 
-> Current version **0.3.0** · See [CHANGELOG.md](CHANGELOG.md) for changes · Full test report: [docs/TEST_REPORT.md](docs/TEST_REPORT.md).
+> Current version **1.0.0** · See [CHANGELOG.md](CHANGELOG.md) for changes · Full test report: [docs/TEST_REPORT.md](docs/TEST_REPORT.md).
 
 ![EnginePK main window: single-row settings bar, empty engine list, Xiangqi file coordinates](docs/screenshots/gui-main.png)
 
@@ -21,7 +21,7 @@
 
 ![Match history: all moves scroll, and every finished game is listed inline with a “View” button](docs/screenshots/gui-history-list.png)
 
-![Version display & update check: “System → About & Updates” shows v0.3.0 and the GitHub Releases check result](docs/screenshots/gui-update-check.png)
+![Version display & update check: “System → About & Updates” shows the version (this capture is from v0.3.0) and the GitHub Releases check result](docs/screenshots/gui-update-check.png)
 
 ## Highlights
 
@@ -36,7 +36,7 @@
 - **Custom engine display names**: a display name entered when adding an engine is kept after probing instead of being overwritten by the engine's self-reported name; “Rename” on the engine card changes it at any time and saves it to `config.json`.
 - **Themes & layout**: Ink Jade / Midnight / Cinnabar / Paper themes and Comfortable / Compact density. Five modules can be enabled independently and placed in the left sidebar, main area or right sidebar. **“Engines & Parameters” is one truly integrated card**: selecting an engine expands Threads, Hash, pondering and all UCI options *inside that engine card*; there is no separate “Engine parameters” section or duplicate panel below. By default **Match History** and **Import & Cloud DB** are also in the lower left sidebar, while the main area keeps only the match console, board and thinking panels. Modules can still be moved freely from the Modules menu.
 - **Multilingual interface**: switch in System between **简体中文 / English / 日本語 / 한국어 / Tiếng Việt / ไทย / Русский**. Core interface strings are localized; longer untranslated descriptions fall back to English in non-Chinese languages. The choice is stored as `ui.language`, applies immediately and persists. Extra system fonts for Japanese, Korean, Thai, Cyrillic and Vietnamese are loaded automatically as fallbacks.
-- **Version display & update check**: the current version (e.g. `v0.3.0`) is shown next to the EnginePK mark in the top bar; the System menu's “About & Updates” section shows the version and a link to the [GitHub repository](https://github.com/Gumingjie0312/EnginePK). “Check for updates” queries GitHub Releases (`api.github.com/repos/Gumingjie0312/EnginePK/releases/latest`) in the background and compares versions: when a newer release exists it shows the tag, publish time and release-notes excerpt plus Download / Release page / Copy link buttons; up-to-date and error states are reported too. It only checks — nothing is downloaded or installed automatically. The CLI has the same check: `enginepk check-update [--json]`.
+- **Version display & update check**: the current version (now `v1.0.0`) is shown next to the EnginePK mark in the top bar; the System menu's “About & Updates” section shows the version and a link to the [GitHub repository](https://github.com/Gumingjie0312/EnginePK). “Check for updates” queries GitHub Releases (`api.github.com/repos/Gumingjie0312/EnginePK/releases/latest`) in the background and compares versions: when a newer release exists it shows the tag, publish time and release-notes excerpt plus Download / Release page / Copy link buttons; up-to-date and error states are reported too. It only checks — nothing is downloaded or installed automatically. The CLI has the same check: `enginepk check-update [--json]`.
 - **New icon**: a minimal rounded jade tile with a single ivory Chinese-chess ring and one gold centre dot, with no text or decoration. Rather than an approximated vector drawing, the original [`assets/icon.png`](assets/icon.png) is embedded at build time and decoded for the window / taskbar icon, top-bar mark and System → About & Updates. A multi-resolution [`assets/icon.ico`](assets/icon.ico) is also embedded as a Windows executable resource, so Explorer, shortcuts and the taskbar show the branded icon.
 - **Interactive board**: live match sync; when idle, click legal moves, undo/reset, freely place/erase pieces, or use the current legal position as the starting position.
 - **Import & cloud database**: import PGN (multiple games), JSON, FEN and TXT individually, in batch or by drag and drop; load initial or final positions onto the board. Query the Xiangqi cloud database and filter unbalanced positions with a Red-perspective score-gap threshold.
@@ -46,7 +46,7 @@
 
 ## Quick start (Windows x64)
 
-1. Download `enginepk-0.3.0-windows-x64.zip` from [GitHub Releases v0.3.0](https://github.com/Gumingjie0312/EnginePK/releases/tag/v0.3.0) (Windows x64), or use a local build in [`dist/`](dist/).
+1. Download `enginepk-1.0.0-windows-x64.zip` from [GitHub Releases v1.0.0](https://github.com/Gumingjie0312/EnginePK/releases/tag/v1.0.0) (Windows x64), or use a local build in [`dist/`](dist/).
 2. Run `enginepk-gui.exe`. The engine list is empty on first launch; keep `enginepk-gui.exe` and `enginepk.exe` in the same folder.
 3. In the left **Engines & Parameters** panel click “＋ Add engine”, choose a Xiangqi **UCI** engine executable of your own, then click “Add & probe”. At least **two participant profiles** must be added and selected before “Start Match” is enabled. Select an engine card and its Threads, Hash, pondering and engine-specific UCI options expand **inside that card**.
 4. The top bar is a **single settings row**: `EnginePK` followed by Engines / Match / Records / Board / Theme / Modules / System menus on the left; Games finished/total, phase badge and Start/Pause/Resume/Stop on the right. Settings popups never dim the background, do not block the rest of the menus, and their controls respond immediately.
@@ -172,11 +172,11 @@ cargo build --release --bins
 
 ## Automated GitHub Releases
 
-`.github/workflows/release.yml` runs on every `v*` tag push or manual `workflow_dispatch` (enter a tag such as `v0.3.0`):
+`.github/workflows/release.yml` runs on every `v*` tag push or manual `workflow_dispatch` (enter a tag such as `v1.0.0`):
 
 1. Six targets build and package in parallel: Windows x64, Windows ARM64, Linux x64, Linux ARM64, macOS Apple Silicon and macOS Intel. Windows artifacts are `.zip`; Linux/macOS artifacts are `.tar.gz`. Every archive contains both binaries, Chinese and English READMEs, the clean default config, icon, docs and samples.
 2. Windows x64, Linux x64 and macOS arm64 run the full `cargo test --locked --all-targets` suite first; the other targets are built natively or cross-compiled.
-3. After all builds succeed, `softprops/action-gh-release` creates the GitHub Release and uploads all six archives. The current version is tagged **`v0.3.0`** (Cargo SemVer `0.3.0`); earlier versions are `v0.2.0` and the first public beta `v0.1beta` (`0.1.0-beta`).
+3. After all builds succeed, `softprops/action-gh-release` creates the GitHub Release and uploads all six archives. The current version is tagged **`v1.0.0`** (Cargo SemVer `1.0.0`); earlier versions are `v0.3.0`, `v0.2.0` and the first public beta `v0.1beta` (`0.1.0-beta`).
 4. You can also trigger it from Actions → Release → Run workflow. Release page: <https://github.com/Gumingjie0312/EnginePK/releases>.
 
 ## Boundaries and licenses
