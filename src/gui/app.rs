@@ -2785,6 +2785,115 @@ impl GuiApp {
         }
     }
 
+    /// 从统计面板的局势图点击某一步：用当前盘的着法/评估构造一份临时只读棋谱，
+    /// 打开棋谱预览并定位到该步，不修改主棋盘、不打断正在进行的对局。
+    pub(super) fn open_current_game_review_at(&mut self, step: usize) {
+        let start_fen = if self.current_initial_fen.trim().is_empty() {
+            self.config
+                .game
+                .initial_fen
+                .clone()
+                .filter(|fen| XiangqiPosition::from_fen(fen).is_ok())
+                .unwrap_or_else(|| INITIAL_FEN.to_string())
+        } else {
+            self.current_initial_fen.clone()
+        };
+        let Ok(start) = XiangqiPosition::from_fen(&start_fen) else {
+            self.set_notice("当前对局起始局面无效，无法回看局势图。", true);
+            return;
+        };
+        let mut positions = Vec::with_capacity(self.last_moves.len() + 1);
+        positions.push(start);
+        for chip in &self.last_moves {
+            let Some(fen) = chip.fen_after.as_deref() else {
+                self.set_notice("当前对局的部分局面记录缺失，无法回看。", true);
+                return;
+            };
+            match XiangqiPosition::from_fen(fen) {
+                Ok(position) => positions.push(position),
+                Err(error) => {
+                    self.set_notice(format!("无法解析当前对局的局面：{error}"), true);
+                    return;
+                }
+            }
+        }
+        let game_no = self.current_game.unwrap_or(0);
+        let finished = self.history.iter().rev().find(|row| row.game == game_no);
+        let (result_code, result_label, termination, detail, red, black) = match finished {
+            Some(row) => (
+                row.result.pgn().to_string(),
+                row.result.label_zh().to_string(),
+                row.reason_label.clone(),
+                row.detail.clone(),
+                row.red.clone(),
+                row.black.clone(),
+            ),
+            None => (
+                String::new(),
+                i18n::t("进行中", "In progress").to_string(),
+                String::new(),
+                String::new(),
+                self.current_red
+                    .as_ref()
+                    .map(|engine| engine.name.clone())
+                    .unwrap_or_default(),
+                self.current_black
+                    .as_ref()
+                    .map(|engine| engine.name.clone())
+                    .unwrap_or_default(),
+            ),
+        };
+        let initial_fen = positions
+            .first()
+            .map(XiangqiPosition::to_fen)
+            .unwrap_or(start_fen);
+        let final_fen = positions
+            .last()
+            .map(XiangqiPosition::to_fen)
+            .unwrap_or_default();
+        let view = RecordView {
+            title: i18n::pick(
+                format!("第 {game_no} 盘 · 当前对局"),
+                format!("Game {game_no} · current game"),
+            ),
+            source: "current".into(),
+            name: "current".into(),
+            index: 0,
+            red,
+            black,
+            result: result_code,
+            result_label,
+            termination,
+            detail,
+            date: String::new(),
+            event: i18n::t("EnginePK 当前对局", "EnginePK current game").to_string(),
+            rule: i18n::rule_label(self.config.game.rule).to_string(),
+            initial_fen,
+            final_fen,
+            moves: self
+                .last_moves
+                .iter()
+                .map(|chip| chip.uci.clone())
+                .collect(),
+            notations: self
+                .last_moves
+                .iter()
+                .map(|chip| chip.notation.clone())
+                .collect(),
+            positions,
+            evaluations: self.evaluation_points.values().cloned().collect(),
+        };
+        let step = step.min(view.step_count());
+        self.preview = Some(RecordPreview {
+            views: vec![view],
+            view_index: 0,
+            step,
+            opened_from: i18n::t("当前对局局势图", "Current game eval graph").to_string(),
+            auto_play: false,
+            last_tick: None,
+        });
+    }
+
     /// 预览“棋谱导入与云库”列表中某一项。
     fn open_imported_preview(&mut self, index: usize) {
         let Some(item) = self.imported_positions.get(index) else {
@@ -4494,7 +4603,7 @@ impl GuiApp {
                             };
                             nps_box.response.on_hover_ui(|ui| {
                                 Self::hover_position_preview(ui, title, fen);
-                            });
+                            }).on_hover_cursor(egui::CursorIcon::PointingHand);
                         } else {
                             nps_box.response.on_hover_text(i18n::t(
                                 "引擎输出 info 后显示实时 NPS；悬停可查看当前主变推测的终点局面。",
@@ -4615,7 +4724,7 @@ impl GuiApp {
                                         );
                                         response.on_hover_ui(|ui| {
                                             Self::hover_position_preview(ui, title, fen);
-                                        });
+                                        }).on_hover_cursor(egui::CursorIcon::PointingHand);
                                     }
                                 }
                             },
@@ -4648,7 +4757,7 @@ impl GuiApp {
                                     );
                                     response.on_hover_ui(|ui| {
                                         Self::hover_position_preview(ui, title, fen);
-                                    });
+                                    }).on_hover_cursor(egui::CursorIcon::PointingHand);
                                 }
                             });
                     }
@@ -4767,7 +4876,7 @@ impl GuiApp {
                                             );
                                             response.on_hover_ui(|ui| {
                                                 Self::hover_position_preview(ui, &title, fen);
-                                            });
+                                            }).on_hover_cursor(egui::CursorIcon::PointingHand);
                                         }
                                         index += 1;
                                         if index < moves.len() && moves[index].side == Color::Black {
@@ -4790,7 +4899,7 @@ impl GuiApp {
                                                 );
                                                 response.on_hover_ui(|ui| {
                                                     Self::hover_position_preview(ui, &title, fen);
-                                                });
+                                                }).on_hover_cursor(egui::CursorIcon::PointingHand);
                                             }
                                             index += 1;
                                         } else {
@@ -4811,7 +4920,7 @@ impl GuiApp {
                                             );
                                             response.on_hover_ui(|ui| {
                                                 Self::hover_position_preview(ui, &title, fen);
-                                            });
+                                            }).on_hover_cursor(egui::CursorIcon::PointingHand);
                                         }
                                         index += 1;
                                     }

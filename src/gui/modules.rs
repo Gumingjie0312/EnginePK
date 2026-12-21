@@ -3105,7 +3105,15 @@ impl GuiApp {
                     .strong()
                     .color(p.text_soft),
                 );
-                Self::draw_evaluation_chart(ui, view.evaluations.clone(), Some(step as u32 + 1));
+                if let Some(target_step) = Self::draw_evaluation_chart(
+                    ui,
+                    view.evaluations.clone(),
+                    Some(step as u32),
+                    true,
+                ) {
+                    preview.step = (target_step as usize).min(view.step_count());
+                    preview.auto_play = false;
+                }
                 // 找出相邻评估变化最大的转折点，提供“复盘跳转”。
                 if let Some((ply, swing)) = biggest_evaluation_swing(&view.evaluations) {
                     ui.horizontal_wrapped(|ui| {
@@ -3313,7 +3321,7 @@ impl GuiApp {
                                         );
                                         response = response.on_hover_ui(|ui| {
                                             Self::hover_position_preview(ui, &title, &fen);
-                                        });
+                                        }).on_hover_cursor(egui::CursorIcon::PointingHand);
                                     }
                                     if response.clicked() {
                                         preview.step = index + 1;
@@ -3344,7 +3352,7 @@ impl GuiApp {
                                             );
                                             response = response.on_hover_ui(|ui| {
                                                 Self::hover_position_preview(ui, &title, &fen);
-                                            });
+                                            }).on_hover_cursor(egui::CursorIcon::PointingHand);
                                         }
                                         if response.clicked() {
                                             preview.step = index + 2;
@@ -3374,6 +3382,7 @@ impl GuiApp {
 
     fn stats_module(&mut self, ui: &mut Ui) {
         let p = theme::p();
+        let mut chart_jump: Option<u32> = None;
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
@@ -3413,11 +3422,14 @@ impl GuiApp {
                     .strong()
                     .color(p.text_soft),
                 );
-                Self::draw_evaluation_chart(
+                if let Some(target_step) = Self::draw_evaluation_chart(
                     ui,
                     self.evaluation_points.values().cloned().collect(),
-                    Some(self.last_moves.len() as u32 + 1),
-                );
+                    Some(self.last_moves.len() as u32),
+                    true,
+                ) {
+                    chart_jump = Some(target_step);
+                }
             }
             let Some(stats) = self.match_stats.clone() else {
                 ui.add_space(4.0);
@@ -3561,6 +3573,9 @@ impl GuiApp {
                 );
             }
         });
+        if let Some(target_step) = chart_jump {
+            self.open_current_game_review_at(target_step as usize);
+        }
     }
 
     /// 批量统计设置：置信水平与 SPRT 参数（对局运行中不显示，避免中途改假设）。
@@ -4599,14 +4614,20 @@ impl GuiApp {
     pub(super) fn draw_evaluation_chart(
         ui: &mut Ui,
         points: Vec<crate::events::EvaluationPoint>,
-        current_ply: Option<u32>,
-    ) {
+        current_step: Option<u32>,
+        clickable: bool,
+    ) -> Option<u32> {
         if points.is_empty() {
-            return;
+            return None;
         }
         let p = theme::p();
         let desired = Vec2::new(ui.available_width().max(240.0), 172.0);
-        let (rect, response) = ui.allocate_exact_size(desired, Sense::hover());
+        let sense = if clickable {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let (rect, response) = ui.allocate_exact_size(desired, sense);
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, egui::CornerRadius::same(4), p.panel_alt);
         painter.rect_stroke(
@@ -4670,18 +4691,28 @@ impl GuiApp {
             .map(|pt| pt.plot_value().abs())
             .fold(50.0_f64, f64::max)
             .max(100.0);
-        let max_ply_u32 = points.iter().map(|pt| pt.ply).max().unwrap_or(1).max(1);
-        let max_ply = max_ply_u32 as f32;
-        // 当前局面沿图移动的竖针：当前盘用已走步数 + 1（与“记录评估时
-        // ply = last_moves.len() + 1”一致），复盘用回放步数 + 1，并夹在
-        // 已有点的范围；引擎尚未给出新分时仍可显示最近一步的分数。
-        let current_target = current_ply.map(|ply| ply.max(1).min(max_ply_u32));
+        // 评估点按“走这一步之前”的 ply（moves.len()+1）记录；图表横轴统一
+        // 显示“已经走了多少步”（ply-1），这样竖针与棋盘局面/回放步数一一对应。
+        let point_step = |point: &crate::events::EvaluationPoint| point.ply.saturating_sub(1);
+        let max_step_u32 = points
+            .iter()
+            .map(point_step)
+            .max()
+            .unwrap_or(0)
+            .max(current_step.unwrap_or(0))
+            .max(1);
+        let max_step = max_step_u32 as f32;
+        let current_target = current_step.map(|step| step.min(max_step_u32));
         let current_point = current_target.and_then(|target| {
             points
                 .iter()
-                .filter(|point| point.ply <= target)
-                .max_by_key(|point| point.ply)
-                .or_else(|| points.iter().min_by_key(|point| point.ply.abs_diff(target)))
+                .filter(|point| point_step(point) <= target)
+                .max_by_key(|point| point_step(point))
+                .or_else(|| {
+                    points
+                        .iter()
+                        .min_by_key(|point| point_step(point).abs_diff(target))
+                })
         });
         if let Some(point) = current_point {
             let red = point.display_for(Color::Red);
@@ -4713,7 +4744,7 @@ impl GuiApp {
                 p.faint,
             );
         }
-        let x_for = |ply: f32| plot.left() + plot.width() * (ply / max_ply).clamp(0.0, 1.0);
+        let x_for = |step: f32| plot.left() + plot.width() * (step / max_step).clamp(0.0, 1.0);
         let y_for = |value: f64| {
             let frac = (value / max_abs).clamp(-1.0, 1.0) as f32;
             mid_y - frac * (plot.height() * 0.44)
@@ -4728,11 +4759,21 @@ impl GuiApp {
         }
         let red_line: Vec<egui::Pos2> = points
             .iter()
-            .map(|pt| egui::pos2(x_for(pt.ply as f32), y_for(pt.plot_value_for(Color::Red))))
+            .map(|pt| {
+                egui::pos2(
+                    x_for(point_step(pt) as f32),
+                    y_for(pt.plot_value_for(Color::Red)),
+                )
+            })
             .collect();
         let black_line: Vec<egui::Pos2> = points
             .iter()
-            .map(|pt| egui::pos2(x_for(pt.ply as f32), y_for(pt.plot_value_for(Color::Black))))
+            .map(|pt| {
+                egui::pos2(
+                    x_for(point_step(pt) as f32),
+                    y_for(pt.plot_value_for(Color::Black)),
+                )
+            })
             .collect();
         for window in red_line.windows(2) {
             painter.line_segment(
@@ -4782,19 +4823,20 @@ impl GuiApp {
             egui::pos2(plot.right() - 4.0, plot.bottom() - 2.0),
             Align2::RIGHT_BOTTOM,
             i18n::pick(
-                format!("第 {} 步", max_ply as u32),
-                format!("ply {}", max_ply as u32),
+                format!("第 {} 步", max_step_u32),
+                format!("step {}", max_step_u32),
             ),
             FontId::monospace(9.0),
             p.faint,
         );
         let mut hover_tip: Option<String> = None;
         if let Some(pointer) = response.hover_pos() {
-            let ply = (((pointer.x - plot.left()) / plot.width().max(1.0)) * max_ply)
+            let step = (((pointer.x - plot.left()) / plot.width().max(1.0)) * max_step)
                 .round()
-                .clamp(1.0, max_ply) as u32;
-            if let Some(point) = points.iter().min_by_key(|pt| pt.ply.abs_diff(ply)) {
-                let x = x_for(point.ply as f32);
+                .clamp(0.0, max_step) as u32;
+            if let Some(point) = points.iter().min_by_key(|pt| point_step(pt).abs_diff(step)) {
+                let point_at = point_step(point);
+                let x = x_for(point_at as f32);
                 painter.line_segment(
                     [egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())],
                     Stroke::new(1.0_f32, p.border_hi),
@@ -4811,7 +4853,7 @@ impl GuiApp {
                 hover_tip = Some(i18n::pick(
                     format!(
                         "第 {} 步\n红方视角：{}（{}）\n黑方视角：{}（{}）\n最佳着法：{}",
-                        point.ply,
+                        point_at,
                         point.display_for(Color::Red),
                         point.plot_value_for(Color::Red) / 100.0,
                         point.display_for(Color::Black),
@@ -4819,8 +4861,8 @@ impl GuiApp {
                         if best.is_empty() { "—" } else { best.as_str() },
                     ),
                     format!(
-                        "Ply {}\nRed perspective: {} ({:+.2})\nBlack perspective: {} ({:+.2})\nBest move: {}",
-                        point.ply,
+                        "Step {}\nRed perspective: {} ({:+.2})\nBlack perspective: {} ({:+.2})\nBest move: {}",
+                        point_at,
                         point.display_for(Color::Red),
                         point.plot_value_for(Color::Red) / 100.0,
                         point.display_for(Color::Black),
@@ -4830,9 +4872,30 @@ impl GuiApp {
                 ));
             }
         }
-        if let Some(tip) = hover_tip {
-            response.on_hover_text(tip);
+        if let Some(mut tip) = hover_tip {
+            if clickable {
+                tip.push('\n');
+                tip.push_str(i18n::t(
+                    "点击跳到这个局面",
+                    "Click to jump to this position",
+                ));
+            }
+            response.clone().on_hover_text(tip);
         }
+        if clickable {
+            response
+                .clone()
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if response.clicked() {
+                if let Some(pointer) = response.interact_pointer_pos() {
+                    let step = (((pointer.x - plot.left()) / plot.width().max(1.0)) * max_step)
+                        .round()
+                        .clamp(0.0, max_step) as u32;
+                    return Some(step);
+                }
+            }
+        }
+        None
     }
 
     fn diagnostics_module(&mut self, ui: &mut Ui) {
