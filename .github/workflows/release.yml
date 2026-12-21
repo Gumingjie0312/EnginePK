@@ -142,7 +142,7 @@ jobs:
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           name: EnginePK ${{ inputs.tag || github.ref_name }}
-          prerelease: true
+          prerelease: false
           generate_release_notes: true
           body: |
             ## EnginePK 0.3.0
