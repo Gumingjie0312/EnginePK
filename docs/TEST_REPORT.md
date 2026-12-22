@@ -1,4 +1,4 @@
-# EnginePK 全功能测试报告（0.2.0 / 0.3.0 / 1.0.0 / 1.1.0 / 1.2.0 / 1.3.0 / 1.3.1 / 1.3.2）
+# EnginePK 全功能测试报告（0.2.0 / 0.3.0 / 1.0.0 / 1.1.0 / 1.2.0 / 1.3.0 / 1.3.1 / 1.3.2 / 1.3.3）
 
 - 测试日期：2026-12-21
 - 测试环境：Windows 11 专业版（NT 10.0.26300），x64；Rust 1.100.1 / Cargo 1.100.1（GNU 工具链）
@@ -286,3 +286,9 @@
 - `parallel_games` > 1 的调度从“整批等齐”改为滚动：任意一盘结束就立即开始赛程里的下一盘（最多 N 盘在跑），成绩按赛程顺序提交已完成前缀，SPRT 在提交后判定并停掉仍在跑的对局。新增 `parallel_rolling_starts_next_game_when_one_finishes`：3 引擎单循环（第 1 盘慢、第 2 盘快、第 3 盘慢），并行 2 时断言第 2 盘结束 < 第 3 盘开始 < 第 1 盘结束，Progress 仍为 1,2,3。
 - 引擎结果在 `shutdown_engines` 之前通过 `on_outcome` 回调交给调度器（否则 quit 最多 450ms 的等待会拖慢补位）。
 - 全量 `cargo test --all-targets`：**104 passed, 2 ignored**。
+
+## 13. 1.3.3 增补：并行总览全量对局与积分榜/Elo 实时更新
+
+- `sync_parallel_focus` 不再裁剪 `parallel_games` 到 16 盘：并行总览按盘号列出本次任务全部对局（进行中 + 已完成）。
+- GUI 新增 `refresh_live_standings()`：在 `GameEnd`（焦点盘与后台盘两条路径）和 `Progress` 后，按 `completed_games` 的全部已完成盘重算 `scoreboard` 与 `match_stats`（Elo / 置信区间 / LOS），滚动并行下乱序完成的盘也能立即反映；Progress 到达后仍以官方值刷新。
+- 全量 `cargo test --all-targets`：**104 passed, 2 ignored**（GUI 状态逻辑无自动化用例，按代码走查 + 现有测试回归验证）。

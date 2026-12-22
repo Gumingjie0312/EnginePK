@@ -1521,18 +1521,8 @@ impl GuiApp {
             state.evaluation_points = self.evaluation_points.clone();
             state.clocks = self.clocks;
         }
-        // 只保留最近 16 盘的状态，避免长联赛占用过多内存；当前焦点盘永不删除。
-        while self.parallel_games.len() > 16 {
-            let Some(stale) = self
-                .parallel_games
-                .iter()
-                .find(|(number, state)| **number != game && state.finished)
-                .map(|(number, _)| *number)
-            else {
-                break;
-            };
-            self.parallel_games.remove(&stale);
-        }
+        // 并行总览要列出本次对局任务里的全部对局（包括已完成的旧盘），
+        // 不再只保留最近 16 盘。
     }
 
     /// 切换当前查看/操作的并行对局；只复制该盘自己的状态，绝不共享棋步、局面或时钟。
@@ -1720,6 +1710,7 @@ impl GuiApp {
                 self.history.sort_by_key(|row| row.game);
                 self.records.extend(record_paths.iter().cloned());
                 self.completed_games.insert(*game, record);
+                self.refresh_live_standings();
             }
             _ => {}
         }
@@ -1734,6 +1725,73 @@ impl GuiApp {
         if ordered.len() == finished_games as usize {
             self.game_results = ordered;
         }
+    }
+
+    /// 并行对局滚动补位时，各盘结束顺序可能与赛程顺序不同：按已经收到
+    /// GameEnd 的全部盘实时重算积分榜与 Elo 等统计，不等 Progress 的
+    /// “已完成前缀”。官方 Progress 到达后也会再调用一次，保持权威一致。
+    fn refresh_live_standings(&mut self) {
+        if self.config.game.parallel_games <= 1 || self.completed_games.is_empty() {
+            return;
+        }
+        let mut rows: Vec<ScoreRow> = Vec::new();
+        for id in &self.config.selected {
+            let Some(engine) = self.config.engines.iter().find(|engine| &engine.id == id) else {
+                continue;
+            };
+            rows.push(ScoreRow {
+                engine_id: engine.id.clone(),
+                name: engine.name.clone(),
+                games: 0,
+                wins: 0,
+                losses: 0,
+                draws: 0,
+                points: 0.0,
+                red_games: 0,
+                black_games: 0,
+            });
+        }
+        let mut results: Vec<GameRecord> = Vec::new();
+        for record in self.completed_games.values() {
+            let red = rows.iter().position(|row| row.engine_id == record.red_id);
+            let black = rows.iter().position(|row| row.engine_id == record.black_id);
+            let (Some(red), Some(black)) = (red, black) else {
+                continue;
+            };
+            if red == black {
+                continue;
+            }
+            rows[red].games += 1;
+            rows[black].games += 1;
+            rows[red].red_games += 1;
+            rows[black].black_games += 1;
+            match record.result {
+                GameResult::RedWin => {
+                    rows[red].wins += 1;
+                    rows[red].points += 1.0;
+                    rows[black].losses += 1;
+                }
+                GameResult::BlackWin => {
+                    rows[black].wins += 1;
+                    rows[black].points += 1.0;
+                    rows[red].losses += 1;
+                }
+                GameResult::Draw => {
+                    rows[red].draws += 1;
+                    rows[black].draws += 1;
+                    rows[red].points += 0.5;
+                    rows[black].points += 0.5;
+                }
+            }
+            results.push(record.clone());
+        }
+        self.scoreboard = rows;
+        self.match_stats = Some(crate::stats::compute_stats(
+            &self.scoreboard,
+            &results,
+            self.config.game.confidence,
+            &self.config.game.sprt,
+        ));
     }
 
     fn apply_event(&mut self, event: MatchEvent) {
@@ -2111,6 +2169,7 @@ impl GuiApp {
                 );
                 self.history.sort_by_key(|row| row.game);
                 self.refresh_archive_records();
+                self.refresh_live_standings();
                 self.save_session_now();
             }
             MatchEvent::Progress {
@@ -2134,6 +2193,7 @@ impl GuiApp {
                     self.match_stats = Some(stats);
                 }
                 self.rebuild_game_results(finished_games);
+                self.refresh_live_standings();
                 self.mark_session_dirty();
             }
             MatchEvent::EngineDiagnostic {

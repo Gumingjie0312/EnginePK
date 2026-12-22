@@ -3741,10 +3741,10 @@ impl GuiApp {
                     .color(p.faint),
                 );
             } else {
-                // 进行中的盘排在前面并带琥珀色“进行中”徽标；已完成的盘
-                // 使用灰绿色“已完成”徽标与结果，便于一眼区分。
+                // 按盘号列出本次对局任务里的全部对局（含已完成的旧盘）：
+                // 进行中带琥珀色“进行中”徽标，已完成带“✓ 已完成”徽标与结果。
                 let mut states: Vec<&ParallelGameState> = self.parallel_games.values().collect();
-                states.sort_by_key(|state| (state.finished, state.game));
+                states.sort_by_key(|state| state.game);
                 for state in states {
                     let is_focus = self.current_game == Some(state.game);
                     let done = state.finished;
