@@ -651,7 +651,7 @@ impl GuiApp {
                                     .speed(1.0),
                             )
                             .on_hover_text(i18n::t(
-                                "1 = 顺序对弈。2～8 = 每批同时进行这么多盘（同样适用于联赛和两引擎对战）；批次内全部结束后才按赛程顺序统一记分、显示进度。SPRT 在整批结束后判定。",
+                                "1 = 顺序对弈。2～8 = 同时进行这么多盘（同样适用于联赛和两引擎对战）；任何一盘结束后立即开始赛程里的下一盘，成绩按赛程顺序统一记分、显示进度。SPRT 在按顺序提交后判定。",
                                 "1 = sequential. 2–8 = run this many games simultaneously in each batch (for both leagues and two-engine matches). A batch is committed to the scoreboard in schedule order after every game finishes. SPRT is evaluated after the whole batch.",
                             ))
                             .changed();
@@ -1038,7 +1038,7 @@ impl GuiApp {
                                         .speed(1.0),
                                 )
                                 .on_hover_text(i18n::t(
-                                    "每批同时进行 1～8 盘；批次内全部结束后按赛程顺序统一记分。",
+                                    "同时进行 1～8 盘；一盘结束立即补下一盘，成绩按赛程顺序统一记分。",
                                     "Run 1–8 games per batch; the batch is committed in schedule order.",
                                 ))
                                 .changed();
@@ -1059,7 +1059,7 @@ impl GuiApp {
                                 ui.label(
                                     RichText::new(i18n::pick(
                                         format!(
-                                            "已启用：{count} 位棋手 · {rounds} 轮 · 共 {expected} 场 · 每批并行 {parallel} 盘（总盘数将自动设为 {expected}）"
+                                            "已启用：{count} 位棋手 · {rounds} 轮 · 共 {expected} 场 · 并行 {parallel} 盘（总盘数将自动设为 {expected}）"
                                         ),
                                         format!(
                                             "Enabled: {count} players · {rounds} rounds · {expected} games · {parallel} per batch (total games set to {expected})"
@@ -3716,7 +3716,7 @@ impl GuiApp {
                 ui.label(
                     RichText::new(i18n::pick(
                         format!(
-                            "● 进行中 {} 盘 · ✓ 已完成 {} 盘 · 每批并行 {} 路",
+                            "● 进行中 {} 盘 · ✓ 已完成 {} 盘 · 并行 {} 路 · 结束一盘立即补位",
                             in_progress_count, completed_count, self.config.game.parallel_games
                         ),
                         format!(
@@ -4262,7 +4262,7 @@ impl GuiApp {
                                 .speed(1.0),
                         )
                         .on_hover_text(i18n::t(
-                            "每批同时进行 1～8 盘；批次内各盘独立局面/引擎，整批结束后按赛程顺序统一记分。",
+                            "同时进行 1～8 盘；一盘结束立即补下一盘，各盘独立局面/引擎，成绩按赛程顺序统一记分。",
                             "Run 1–8 games per batch; each game has its own board/engines, and the whole batch is committed in schedule order afterwards.",
                         ));
                     });
@@ -4649,7 +4649,7 @@ impl GuiApp {
                         self.dirty = true;
                         self.set_notice(
                             format!(
-                                "已应用联赛设置「{}」：{} 位棋手，循环 {} 次，共 {} 场，每批并行 {} 盘；点击“开始联赛”开赛。",
+                                "已应用联赛设置「{}」：{} 位棋手，循环 {} 次，共 {} 场，并行 {} 盘；点击“开始联赛”开赛。",
                                 draft.name.trim(),
                                 count,
                                 draft.legs,

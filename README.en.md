@@ -6,7 +6,7 @@
 
 **A cross-platform Xiangqi (Chinese chess) UCI / UCCI engine match runner: native window + standalone CLI.** It ships no engines — bring your own to run batch matches, leagues and record reviews.
 
-> Current version **1.3.1** · [Changelog](CHANGELOG.md) · [Test report](docs/TEST_REPORT.md) · [Download the latest release](https://github.com/Gumingjie0312/EnginePK/releases/latest)
+> Current version **1.3.2** · [Changelog](CHANGELOG.md) · [Test report](docs/TEST_REPORT.md) · [Download the latest release](https://github.com/Gumingjie0312/EnginePK/releases/latest)
 
 ![EnginePK main window](docs/screenshots/gui-main.png)
 
@@ -27,7 +27,7 @@ EnginePK has no playing strength of its own — it is the **referee + scheduler*
 2. **Engine processes**: for each game the CLI starts two engine processes (Red and Black) and talks UCI / UCCI: `position` → `go` → `bestmove`, plus `go ponder` / `ponderhit` / `stop` when pondering is enabled.
 3. **Adjudication and clocks**: EnginePK validates each move, applies the selected (simplified) rule set and deducts game time / increment / move-time limit; timeouts, illegal moves and engine exits lose the game.
 4. **Event stream**: match events (`GameStart`, `Thinking`, `MovePlayed`, `GameEnd`, `Progress`, …) are sent to the window as JSONL and also written to records and engine logs.
-5. **Parallel games**: `parallel_games` 1–8; each game in a batch has its own engine processes, position, clock and log. Results and statistics are committed in schedule order after the whole batch ends.
+5. **Parallel games**: `parallel_games` 1–8; up to N games run at once, each with its own engine processes, position, clock and log. As soon as one game finishes the next scheduled game starts immediately (rolling refill); results are still committed in schedule order.
 6. **Resume**: progress and unfinished games are saved in `match_session.json` next to `config.json`; after **Stop & save progress**, **Resume last match** continues from each current board, clock and evaluation.
 
 ## Features
@@ -36,7 +36,7 @@ EnginePK has no playing strength of its own — it is the **referee + scheduler*
 - **Formats**: multi-engine round robins, league scheduling (1–4 legs, up to 8 parallel games), colors swapped every game.
 - **Time control**: game time, increment, move-time limit; native ponder / ponderhit / stop; pause / resume / stop.
 - **Statistics**: Elo difference, 95% confidence interval, LOS, head-to-head; SPRT early stop (exactly two engines).
-- **Openings**: custom FEN, text / XQB / OBK opening books, random openings; one shared opening per parallel batch.
+- **Openings**: custom FEN, text / XQB / OBK opening books, random openings; openings are shared within each group of `parallel_games` games.
 - **Records**: PGN / TXT / JSON; in-app preview with step/auto replay, archived records, import (PGN / JSON / FEN / TXT), cloud database queries.
 - **Logs**: raw per-engine communication in `records/logs/`; timeout / crash reports in `records/logs/crashes/`.
 - **UI**: 4 themes, 7 languages, modules can be toggled and moved; growing sections have `>` / `v` collapse toggles.
@@ -104,7 +104,7 @@ cargo build --release --bins
 cargo test
 ```
 
-Automated tests: **103 passed, 2 ignored** (the live cloud database and live GitHub Releases checks). See [docs/TEST_REPORT.md](docs/TEST_REPORT.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Automated tests: **104 passed, 2 ignored** (the live cloud database and live GitHub Releases checks). See [docs/TEST_REPORT.md](docs/TEST_REPORT.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Boundaries and licenses
 

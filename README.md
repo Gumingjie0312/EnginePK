@@ -6,7 +6,7 @@
 
 **跨平台中国象棋 UCI / UCCI 引擎对战器：原生窗口 + 独立 CLI。** 不内置任何引擎；用你自己的引擎做批量测试、联赛编排与棋谱复盘。
 
-> 当前版本 **1.3.1** · [更新日志](CHANGELOG.md) · [测试报告](docs/TEST_REPORT.md) · [下载最新版](https://github.com/Gumingjie0312/EnginePK/releases/latest)
+> 当前版本 **1.3.2** · [更新日志](CHANGELOG.md) · [测试报告](docs/TEST_REPORT.md) · [下载最新版](https://github.com/Gumingjie0312/EnginePK/releases/latest)
 
 ![EnginePK 主界面](docs/screenshots/gui-main.png)
 
@@ -27,7 +27,7 @@ EnginePK 本身不含棋力，它是**裁判 + 调度器**：
 2. **引擎进程**：CLI 为每盘棋分别启动红黑两个引擎进程，通过 UCI / UCCI 协议通信：`position` → `go` → `bestmove`；开启后台思考时还有 `go ponder` / `ponderhit` / `stop`。
 3. **裁决与计时**：引擎返回着法后，由 EnginePK 校验合法性、按所选（简化）棋规裁决，并扣除局时 / 加秒 / 步时上限；超时、非法着、引擎退出判负。
 4. **事件流**：对局过程（`GameStart`、`Thinking`、`MovePlayed`、`GameEnd`、`Progress` 等）以 JSONL 发给窗口实时显示，并写入棋谱与引擎日志。
-5. **多盘并行**：`parallel_games` 1–8；每批 N 盘各有独立的引擎进程、局面、时钟与日志，整批完成后按赛程顺序提交成绩与统计。
+5. **多盘并行**：`parallel_games` 1–8；同时最多跑 N 盘，每盘各有独立的引擎进程、局面、时钟与日志。任意一盘结束就立即开始赛程里的下一盘（滚动补位），成绩仍按赛程顺序提交。
 6. **续赛**：进度与未完成棋谱保存于 `config.json` 同目录的 `match_session.json`；“停止并保存进度”后，下次“继续上次对局”从当前盘面、剩余时间与评估续下。
 
 ## 主要功能
@@ -36,7 +36,7 @@ EnginePK 本身不含棋力，它是**裁判 + 调度器**：
 - **赛制**：多引擎两两循环、联赛轮转编排（每对 1～4 次循环，最多 8 路并行）、每局交换红黑方。
 - **计时**：局时、加秒、步时上限；原生 ponder / ponderhit / stop；暂停 / 继续 / 停止。
 - **统计**：Elo 差、95% 置信区间、LOS、逐对交手；SPRT 提前停止（恰好两个引擎）。
-- **开局**：自定义 FEN、文本 / XQB / OBK 开局库、随机开局；同一并行批次统一开局。
+- **开局**：自定义 FEN、文本 / XQB / OBK 开局库、随机开局；按 `parallel_games` 分组统一开局（每组 N 盘共用同一开局种子）。
 - **棋谱**：PGN / TXT / JSON；棋谱预览与逐步回放、历史棋谱、导入（PGN / JSON / FEN / TXT）、云库查询。
 - **日志**：每盘每引擎原始通信写入 `records/logs/`；超时 / 崩溃写入 `records/logs/crashes/` 诊断报告。
 - **界面**：4 套主题、7 种语言、模块可开关与移动；可增长区块带 `>` / `v` 收起开关。
@@ -104,7 +104,7 @@ cargo build --release --bins
 cargo test
 ```
 
-自动化测试 **103 项通过、2 项忽略**（联网的云库与 GitHub Releases 检查）。详见 [docs/TEST_REPORT.md](docs/TEST_REPORT.md) 与 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+自动化测试 **104 项通过、2 项忽略**（联网的云库与 GitHub Releases 检查）。详见 [docs/TEST_REPORT.md](docs/TEST_REPORT.md) 与 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
 ## 边界与许可
 

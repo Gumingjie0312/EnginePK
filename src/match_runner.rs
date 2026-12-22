@@ -2091,20 +2091,25 @@ fn play_one_game<V: Variant>(
     initial_fen: String,
     resume: Option<&PartialGameResume>,
     finished_before: u32,
+    on_outcome: impl FnOnce(&GameOutcome),
 ) -> GameOutcome {
     let Some(red_profile) = config.engine(&game.red_id).cloned() else {
-        return GameOutcome {
+        let outcome = GameOutcome {
             result: None,
             record_paths: Vec::new(),
             aborted: false,
         };
+        on_outcome(&outcome);
+        return outcome;
     };
     let Some(black_profile) = config.engine(&game.black_id).cloned() else {
-        return GameOutcome {
+        let outcome = GameOutcome {
             result: None,
             record_paths: Vec::new(),
             aborted: false,
         };
+        on_outcome(&outcome);
+        return outcome;
     };
     let (packet_tx, packet_rx) = mpsc::channel();
     let base_serial = (game.number as u64 + 1) << 8;
@@ -2129,7 +2134,9 @@ fn play_one_game<V: Variant>(
                 message: format!("无法恢复第 {} 盘的未完成棋谱：{error}", game.number),
                 fatal: true,
             });
-            return GameOutcome::aborted();
+            let outcome = GameOutcome::aborted();
+            on_outcome(&outcome);
+            return outcome;
         }
     };
     if let Err(failure) = session.initialize_engines(&packet_tx) {
@@ -2141,11 +2148,15 @@ fn play_one_game<V: Variant>(
                 session.finish_forfeit(side, EndReason::EngineError, detail)
             }
         };
+        on_outcome(&outcome);
         session.shutdown_engines();
         return outcome;
     }
     drop(packet_tx);
     let outcome = session.play();
+    // 先通知调度器（可以立刻开始下一盘），再关闭引擎；关闭最多等 450ms，
+    // 若放在通知之前会让滚动补位慢一拍。
+    on_outcome(&outcome);
     session.shutdown_engines();
     outcome
 }
@@ -2156,106 +2167,51 @@ struct PreparedGame<V: Variant> {
     game: ScheduledGame,
     position: V::Position,
     game_fen: String,
+    opening: Option<String>,
     resume: Option<PartialGameResume>,
 }
 
-/// 执行一个批次：单盘时走原有顺序路径；多盘时每盘独立线程、独立引擎进程
-/// 与独立控制通道，协调器把 Pause/Resume/Stop 广播给所有仍在运行的对局。
-/// 返回值的下标与 `batch` 一一对应，调用方只按该顺序记分，避免完成顺序造成错乱。
-fn play_game_batch<V: Variant>(
+/// 准备一盘待开始的对局：续下快照优先，否则按 `seed_game` 抽取开局。
+/// 失败时返回错误消息（调用方负责发 Error 事件并停止调度）。
+fn prepare_scheduled_game<V: Variant>(
     variant: &V,
     config: &ResolvedConfig,
-    batch: &[PreparedGame<V>],
-    event_tx: &Sender<MatchEvent>,
-    control_rx: &Receiver<Control>,
-    finished_before: u32,
-) -> Vec<GameOutcome> {
-    if batch.len() <= 1 {
-        return batch
-            .iter()
-            .map(|item| {
-                play_one_game(
-                    variant,
-                    config,
-                    &item.game,
-                    event_tx,
-                    control_rx,
-                    item.position.clone(),
-                    item.game_fen.clone(),
-                    item.resume.as_ref(),
-                    finished_before,
-                )
-            })
-            .collect();
-    }
-    let (result_tx, result_rx) = mpsc::channel::<(usize, GameOutcome)>();
-    let mut outcomes: Vec<Option<GameOutcome>> = (0..batch.len()).map(|_| None).collect();
-    std::thread::scope(|scope| {
-        let mut controls: Vec<Option<Sender<Control>>> = Vec::with_capacity(batch.len());
-        for (index, item) in batch.iter().enumerate() {
-            let (control_tx, worker_control_rx) = mpsc::channel::<Control>();
-            controls.push(Some(control_tx));
-            let result_tx = result_tx.clone();
-            let worker_event_tx = event_tx.clone();
-            let game = item.game.clone();
-            let position = item.position.clone();
-            let game_fen = item.game_fen.clone();
-            let resume = item.resume.clone();
-            scope.spawn(move || {
-                let outcome = play_one_game(
-                    variant,
-                    config,
-                    &game,
-                    &worker_event_tx,
-                    &worker_control_rx,
-                    position,
-                    game_fen,
-                    resume.as_ref(),
-                    finished_before,
-                );
-                let _ = result_tx.send((index, outcome));
-            });
-        }
-        drop(result_tx);
-        let mut finished_slots = 0usize;
-        while finished_slots < batch.len() {
-            // 暂停/继续/停止广播给本批所有仍在运行的对局；各盘独立处理自己的
-            // 引擎状态，不会共用局面、走子或计时。
-            loop {
-                match control_rx.try_recv() {
-                    Ok(control) => {
-                        for sender in controls.iter().flatten() {
-                            let _ = sender.send(control);
-                        }
-                    }
-                    Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
-                }
-            }
-            match result_rx.recv_timeout(Duration::from_millis(20)) {
-                Ok((index, outcome)) => {
-                    if let Some(slot) = outcomes.get_mut(index) {
-                        *slot = Some(outcome);
-                    }
-                    if let Some(sender) = controls.get_mut(index) {
-                        sender.take();
-                    }
-                    finished_slots += 1;
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
-        }
-    });
-    outcomes
-        .into_iter()
-        .map(|outcome| {
-            outcome.unwrap_or_else(|| GameOutcome {
-                result: None,
-                record_paths: Vec::new(),
-                aborted: true,
-            })
-        })
-        .collect()
+    game: &ScheduledGame,
+    base_fen: &str,
+    seed_game: u32,
+    partial_by_game: &HashMap<u32, PartialGameResume>,
+) -> Result<PreparedGame<V>, String> {
+    let resume_partial = partial_by_game.get(&game.number).cloned();
+    let (game_fen, opening_label, game_position, resume) = if let Some(partial) = resume_partial {
+        // 续下：使用保存的原始起始局面和已有着法，从当前盘面、剩余
+        // 时间与评估继续；不再重新抽开局或从头重下。
+        let initial_fen = partial.initial_fen.trim().to_string();
+        let start_position = variant.parse_fen(&initial_fen).map_err(|error| {
+            format!("无法恢复第 {} 盘未完成棋谱的起始局面：{error}", game.number)
+        })?;
+        validate_partial_moves(variant, &start_position, &partial.moves, game.number)?;
+        (initial_fen, None, start_position, Some(partial))
+    } else {
+        let (game_fen, opening_label) = crate::opening::prepare_opening_with_seed_game(
+            &config.game.opening,
+            &config.base_dir,
+            base_fen,
+            game.number,
+            seed_game,
+        )
+        .map_err(|error| format!("无法准备第 {} 盘开局：{error}", game.number))?;
+        let game_position = variant
+            .parse_fen(&game_fen)
+            .map_err(|error| format!("第 {} 盘开局局面无效：{error}", game.number))?;
+        (game_fen, opening_label, game_position, None)
+    };
+    Ok(PreparedGame {
+        game: game.clone(),
+        position: game_position,
+        game_fen,
+        opening: opening_label,
+        resume,
+    })
 }
 
 fn emit_between_games_status(
@@ -2273,70 +2229,6 @@ fn emit_between_games_status(
         total_games,
         message: message.to_string(),
     });
-}
-
-/// 在下一盘开始前消费控制消息；Pause 会停在这里直到 Resume/Stop。
-fn gate_between_games(
-    event_tx: &Sender<MatchEvent>,
-    control_rx: &Receiver<Control>,
-    next_game: u32,
-    finished_games: u32,
-    total_games: u32,
-) -> bool {
-    let mut paused = false;
-    loop {
-        loop {
-            match control_rx.try_recv() {
-                Ok(Control::Pause) => {
-                    if !paused {
-                        paused = true;
-                        emit_between_games_status(
-                            event_tx,
-                            MatchState::Paused,
-                            Some(next_game),
-                            finished_games,
-                            total_games,
-                            "对局已暂停；点“继续”开始下一盘",
-                        );
-                    }
-                }
-                Ok(Control::Resume) => {
-                    if paused {
-                        paused = false;
-                        emit_between_games_status(
-                            event_tx,
-                            MatchState::Running,
-                            Some(next_game),
-                            finished_games,
-                            total_games,
-                            "继续对局",
-                        );
-                    }
-                }
-                Ok(Control::Stop) => return true,
-                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
-            }
-        }
-        if !paused {
-            return false;
-        }
-        match control_rx.recv() {
-            Ok(Control::Resume) => {
-                paused = false;
-                emit_between_games_status(
-                    event_tx,
-                    MatchState::Running,
-                    Some(next_game),
-                    finished_games,
-                    total_games,
-                    "继续对局",
-                );
-            }
-            Ok(Control::Stop) => return true,
-            Ok(Control::Pause) => {}
-            Err(_) => return false,
-        }
-    }
 }
 
 /// 运行一场（总盘数为 N 的）对战。`event_tx` 输出稳定 JSONL 事件，`control_rx` 接收暂停/继续/停止。
@@ -2466,8 +2358,9 @@ pub fn run_match_with_resume<V: Variant>(
     let confidence = config.game.confidence;
     let sprt_config = config.game.sprt.clone();
 
-    // 并行盘数：按完整批次同时运行（1 = 传统顺序单盘）。批次里每盘有独立
-    // 引擎进程、控制通道与序列号；协调器等整批结束后才按赛程顺序提交成绩。
+    // 并行盘数：滚动并行（1 = 传统顺序单盘）。始终保持最多 parallel_games 盘
+    // 在跑，任意一盘结束就立刻开始赛程里的下一盘；每盘有独立引擎进程、控制
+    // 通道与序列号，成绩仍按赛程顺序（已完成前缀）提交。
     let parallel_games = config.game.parallel_games.clamp(1, 8) as usize;
     let pending_games: Vec<&ScheduledGame> = schedule
         .iter()
@@ -2483,198 +2376,234 @@ pub fn run_match_with_resume<V: Variant>(
                 .collect()
         })
         .unwrap_or_default();
-    let mut cursor = 0usize;
-    while cursor < pending_games.len() {
-        let batch_end = (cursor + parallel_games).min(pending_games.len());
-        if gate_between_games(
-            &event_tx,
-            &control_rx,
-            pending_games[cursor].number,
-            finished_games,
-            total_games,
-        ) {
-            aborted = true;
-            break;
-        }
-        // 先为整批准备好开局与开局标签，任何一个失败都不会留下半启动的盘。
-        let mut prepared: Vec<PreparedGame<V>> = Vec::new();
-        let mut opening_labels: Vec<Option<String>> = Vec::new();
-        let mut prepare_failed = false;
-        // 同一并行批次的所有对局共用批首盘号来抽取开局：开局库选中同一个
-        // 起始局面，随机开局使用同一随机种子生成完全相同的开局。
-        let batch_seed_game = pending_games[cursor].number;
-        for game in &pending_games[cursor..batch_end] {
-            let resume_partial = partial_by_game.get(&game.number).cloned();
-            let (game_fen, opening_label, game_position, resume) = if let Some(partial) =
-                resume_partial
+    // 滚动并行调度：始终保持最多 parallel_games 盘在跑；任意一盘结束就立刻
+    // 补上赛程里的下一盘（不再等整批全部结束）。每盘有独立引擎进程、控制
+    // 通道与序列号；成绩仍按赛程顺序提交（已完成前缀）。
+    let mut sprt_decision = None;
+    let mut sprt_llr = None;
+    let mut user_stopped = false;
+
+    std::thread::scope(|scope| {
+        let (result_tx, result_rx) = mpsc::channel::<(usize, GameOutcome)>();
+        let mut outcomes: Vec<Option<GameOutcome>> =
+            (0..pending_games.len()).map(|_| None).collect();
+        let mut active: HashMap<usize, Sender<Control>> = HashMap::new();
+        let mut next_start = 0usize;
+        let mut committed = 0usize;
+        let mut paused = false;
+        let mut stopping = false;
+
+        loop {
+            // 1) 控制消息广播给所有正在运行的对局。
+            loop {
+                match control_rx.try_recv() {
+                    Ok(control) => {
+                        match control {
+                            Control::Pause => paused = true,
+                            Control::Resume => paused = false,
+                            Control::Stop => {
+                                stopping = true;
+                                user_stopped = true;
+                            }
+                        }
+                        for sender in active.values() {
+                            let _ = sender.send(control);
+                        }
+                    }
+                    Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+                }
+            }
+
+            // 2) 有空闲并行槽位就立刻开始赛程里的下一盘。
+            while !paused
+                && !stopping
+                && next_start < pending_games.len()
+                && active.len() < parallel_games
             {
-                // 续下：使用保存的原始起始局面和已有着法，从当前盘面、剩余
-                // 时间与评估继续；不再重新抽开局或从头重下。
-                let initial_fen = partial.initial_fen.trim().to_string();
-                let start_position = match variant.parse_fen(&initial_fen) {
-                    Ok(position) => position,
+                let game = pending_games[next_start];
+                // 开局抽取仍按“批首盘号”分组：每 parallel_games 盘共用同一个
+                // 种子（与旧批次语义一致），只是调度改成有空位就补位。
+                let seed_game =
+                    pending_games[(next_start / parallel_games) * parallel_games].number;
+                let item = match prepare_scheduled_game(
+                    variant,
+                    config,
+                    game,
+                    &base_fen,
+                    seed_game,
+                    &partial_by_game,
+                ) {
+                    Ok(item) => item,
                     Err(error) => {
-                        aborted = true;
-                        stop_reason = "opening";
                         let _ = event_tx.send(MatchEvent::Error {
-                            message: format!(
-                                "无法恢复第 {} 盘未完成棋谱的起始局面：{error}",
-                                game.number
-                            ),
+                            message: error,
                             fatal: true,
                         });
-                        prepare_failed = true;
+                        aborted = true;
+                        stop_reason = "opening";
+                        stopping = true;
                         break;
                     }
                 };
-                if let Err(error) =
-                    validate_partial_moves(variant, &start_position, &partial.moves, game.number)
-                {
+                let red = config.engine(&item.game.red_id).expect("schedule 已校验");
+                let black = config.engine(&item.game.black_id).expect("schedule 已校验");
+                let _ = event_tx.send(MatchEvent::GameStart {
+                    game: item.game.number,
+                    total_games,
+                    round: item.game.round,
+                    red: red.brief(),
+                    black: black.brief(),
+                    rule: config.game.rule,
+                    initial_fen: item.game_fen.clone(),
+                    opening: item.opening.clone(),
+                    time_control: time_control.clone(),
+                    resume_moves: item
+                        .resume
+                        .as_ref()
+                        .map(|resume| resume.moves.clone())
+                        .unwrap_or_default(),
+                    resume_evaluations: item
+                        .resume
+                        .as_ref()
+                        .map(|resume| resume.evaluations.clone())
+                        .unwrap_or_default(),
+                    resume_clocks_ms: item.resume.as_ref().map(|resume| resume.clocks_ms),
+                });
+                let (control_tx, worker_control_rx) = mpsc::channel::<Control>();
+                let result_tx = result_tx.clone();
+                let worker_event_tx = event_tx.clone();
+                let index = next_start;
+                active.insert(index, control_tx);
+                let position = item.position.clone();
+                let game_fen = item.game_fen.clone();
+                let resume = item.resume.clone();
+                let game_clone = item.game.clone();
+                let finished_before = finished_games;
+                scope.spawn(move || {
+                    let outcome = play_one_game(
+                        variant,
+                        config,
+                        &game_clone,
+                        &worker_event_tx,
+                        &worker_control_rx,
+                        position,
+                        game_fen,
+                        resume.as_ref(),
+                        finished_before,
+                        |outcome| {
+                            let _ = result_tx.send((index, outcome.clone()));
+                        },
+                    );
+                    let _ = outcome;
+                });
+                next_start += 1;
+            }
+
+            // 3) 按赛程顺序提交已完成的前缀（后面的盘先结束也先缓冲，等前面补上）。
+            while committed < pending_games.len() {
+                let Some(outcome) = outcomes[committed].take() else {
+                    break;
+                };
+                if outcome.aborted || outcome.result.is_none() {
+                    if sprt_decision.is_some() {
+                        // SPRT 已得出结论后停下的后续盘：收尾，不算异常中止。
+                        break;
+                    }
                     aborted = true;
-                    stop_reason = "opening";
-                    let _ = event_tx.send(MatchEvent::Error {
-                        message: error,
-                        fatal: true,
-                    });
-                    prepare_failed = true;
+                    stopping = true;
                     break;
                 }
-                (initial_fen, None, start_position, Some(partial))
-            } else {
-                let (game_fen, opening_label) = match crate::opening::prepare_opening_with_seed_game(
-                    &config.game.opening,
-                    &config.base_dir,
-                    &base_fen,
-                    game.number,
-                    batch_seed_game,
-                ) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        aborted = true;
-                        stop_reason = "opening";
-                        let _ = event_tx.send(MatchEvent::Error {
-                            message: format!("无法准备第 {} 盘开局：{error}", game.number),
-                            fatal: true,
-                        });
-                        prepare_failed = true;
-                        break;
-                    }
+                let Some(result) = outcome.result else {
+                    aborted = true;
+                    stopping = true;
+                    break;
                 };
-                let game_position = match variant.parse_fen(&game_fen) {
-                    Ok(position) => position,
-                    Err(error) => {
-                        aborted = true;
-                        stop_reason = "opening";
-                        let _ = event_tx.send(MatchEvent::Error {
-                            message: format!("第 {} 盘开局局面无效：{error}", game.number),
-                            fatal: true,
-                        });
-                        prepare_failed = true;
-                        break;
+                let game = pending_games[committed];
+                finished_games += 1;
+                summary.decided += u32::from(result != GameResult::Draw);
+                summary.draws += u32::from(result == GameResult::Draw);
+                summary.red_wins += u32::from(result == GameResult::RedWin);
+                summary.black_wins += u32::from(result == GameResult::BlackWin);
+                scorebook.record(game, result);
+                game_results.push(GameRecord {
+                    red_id: game.red_id.clone(),
+                    black_id: game.black_id.clone(),
+                    result,
+                });
+                summary.records.extend(outcome.record_paths);
+                let stats =
+                    stats::compute_stats(&scorebook.rows, &game_results, confidence, &sprt_config);
+                let _ = event_tx.send(MatchEvent::Progress {
+                    finished_games,
+                    total_games,
+                    decided: summary.decided,
+                    draws: summary.draws,
+                    red_wins: summary.red_wins,
+                    black_wins: summary.black_wins,
+                    scoreboard: scorebook.rows.clone(),
+                    stats: Some(stats.clone()),
+                });
+                if let Some(sprt) = stats.sprt.as_ref() {
+                    if sprt.enabled && sprt.decision != crate::stats::SprtDecision::Continue {
+                        sprt_decision = Some(sprt.decision);
+                        sprt_llr = Some(sprt.llr);
                     }
-                };
-                (game_fen, opening_label, game_position, None)
-            };
-            prepared.push(PreparedGame {
-                game: (*game).clone(),
-                position: game_position,
-                game_fen,
-                resume,
-            });
-            opening_labels.push(opening_label);
-        }
-        if prepare_failed || prepared.is_empty() {
-            break;
-        }
-        for (item, opening_label) in prepared.iter().zip(opening_labels.into_iter()) {
-            let red = config.engine(&item.game.red_id).expect("schedule 已校验");
-            let black = config.engine(&item.game.black_id).expect("schedule 已校验");
-            let _ = event_tx.send(MatchEvent::GameStart {
-                game: item.game.number,
-                total_games,
-                round: item.game.round,
-                red: red.brief(),
-                black: black.brief(),
-                rule: config.game.rule,
-                initial_fen: item.game_fen.clone(),
-                opening: opening_label,
-                time_control,
-                resume_moves: item
-                    .resume
-                    .as_ref()
-                    .map(|resume| resume.moves.clone())
-                    .unwrap_or_default(),
-                resume_evaluations: item
-                    .resume
-                    .as_ref()
-                    .map(|resume| resume.evaluations.clone())
-                    .unwrap_or_default(),
-                resume_clocks_ms: item.resume.as_ref().map(|resume| resume.clocks_ms),
-            });
-        }
-        let outcomes = play_game_batch(
-            variant,
-            config,
-            &prepared,
-            &event_tx,
-            &control_rx,
-            finished_games,
-        );
-        let mut sprt_decision = None;
-        let mut sprt_llr = None;
-        for (item, outcome) in prepared.iter().zip(outcomes.into_iter()) {
-            if outcome.aborted || outcome.result.is_none() {
-                aborted = true;
+                }
+                committed += 1;
+            }
+            if aborted {
                 break;
             }
-            let Some(result) = outcome.result else {
-                aborted = true;
+            if committed == pending_games.len() && active.is_empty() {
                 break;
-            };
-            let game = &item.game;
-            finished_games += 1;
-            summary.decided += u32::from(result != GameResult::Draw);
-            summary.draws += u32::from(result == GameResult::Draw);
-            summary.red_wins += u32::from(result == GameResult::RedWin);
-            summary.black_wins += u32::from(result == GameResult::BlackWin);
-            scorebook.record(game, result);
-            game_results.push(GameRecord {
-                red_id: game.red_id.clone(),
-                black_id: game.black_id.clone(),
-                result,
-            });
-            summary.records.extend(outcome.record_paths);
-            let stats =
-                stats::compute_stats(&scorebook.rows, &game_results, confidence, &sprt_config);
-            let _ = event_tx.send(MatchEvent::Progress {
-                finished_games,
-                total_games,
-                decided: summary.decided,
-                draws: summary.draws,
-                red_wins: summary.red_wins,
-                black_wins: summary.black_wins,
-                scoreboard: scorebook.rows.clone(),
-                stats: Some(stats.clone()),
-            });
-            // SPRT 只对恰好两个引擎生效。并行批次在整批成绩按顺序提交后判定，
-            // 不做半批丢弃，避免棋盘上已经完赛的结果却不计入积分/续赛状态。
-            if let Some(sprt) = stats.sprt.as_ref() {
-                if sprt.enabled && sprt.decision != crate::stats::SprtDecision::Continue {
-                    sprt_decision = Some(sprt.decision);
-                    sprt_llr = Some(sprt.llr);
+            }
+            // SPRT 得出结论：不再开新盘，已开始的盘通知停止并等它们收尾。
+            if sprt_decision.is_some() && !stopping {
+                stopping = true;
+                for sender in active.values() {
+                    let _ = sender.send(Control::Stop);
+                }
+            }
+            if stopping && active.is_empty() {
+                break;
+            }
+
+            // 4) 等待一盘结束（或控制消息）。
+            if active.is_empty() {
+                match control_rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok(control) => match control {
+                        Control::Pause => paused = true,
+                        Control::Resume => paused = false,
+                        Control::Stop => {
+                            stopping = true;
+                            user_stopped = true;
+                        }
+                    },
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match result_rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok((index, outcome)) => {
+                        active.remove(&index);
+                        if let Some(slot) = outcomes.get_mut(index) {
+                            *slot = Some(outcome);
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
         }
-        if aborted {
-            break;
-        }
-        cursor = batch_end;
-        if let Some(decision) = sprt_decision {
-            summary.sprt_decision = Some(decision);
-            summary.sprt_llr = sprt_llr;
-            stop_reason = "sprt";
-            break;
-        }
+    });
+
+    if user_stopped {
+        aborted = true;
+    }
+    if sprt_decision.is_some() {
+        summary.sprt_decision = sprt_decision;
+        summary.sprt_llr = sprt_llr;
+        stop_reason = "sprt";
     }
 
     summary.finished_games = finished_games;

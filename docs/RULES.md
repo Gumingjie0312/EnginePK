@@ -1,6 +1,6 @@
 # EnginePK 棋规与计时说明
 
-本文档描述 `EnginePK 1.3.1`（Cargo 包版本 `1.3.1`）裁决器的边界。`game.rule` / JSON 配置代码为 `chinese`、`asian`、`tian_tian`、`world`、`computer`、`allow_chase`、`no_judgement`；CLI `--rule` 用连字符形式（如 `tian-tian`、`allow-chase`、`no-judgement`）。界面均标注“简化”。
+本文档描述 `EnginePK 1.3.2`（Cargo 包版本 `1.3.2`）裁决器的边界。`game.rule` / JSON 配置代码为 `chinese`、`asian`、`tian_tian`、`world`、`computer`、`allow_chase`、`no_judgement`；CLI `--rule` 用连字符形式（如 `tian-tian`、`allow-chase`、`no-judgement`）。界面均标注“简化”。
 
 > **重要**：这些是为引擎自动对战设计的、确定且可复现的简化裁决规则，不是中国象棋协会《象棋竞赛规则》、世界象棋联合会《世界象棋规则》或腾讯天天象棋平台的完整认证实现。“长杀”“一将一杀”、假根子、联合捉子、兵卒特殊捉、天天象棋的“提示强制变招”交互等**没有**完整实现。正式比赛/平台对局请以官方裁判为准。
 

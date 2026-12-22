@@ -1684,3 +1684,57 @@ fn force_change_move_rejects_the_movers_long_chase_and_retries() {
     );
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn parallel_rolling_starts_next_game_when_one_finishes() {
+    // 滚动并行：3 引擎单循环（第 1 盘 B-C 慢、第 2 盘 A-C 快、第 3 盘 A-B），
+    // 并行 2 时第 2 盘先结束，应立即补上第 3 盘，而不是等第 1 盘（慢）也结束。
+    let dir = temp_case("parallel-rolling");
+    let engines = vec![
+        mock_engine("a", "快甲", &["--script", "d8e8", "--delay-ms", "1"]),
+        mock_engine("b", "慢乙", &["--script", "d8e8", "--delay-ms", "150"]),
+        mock_engine("c", "快丙", &["--script", "d8e8", "--delay-ms", "1"]),
+    ];
+    let config = base_config(
+        &dir,
+        engines,
+        &["a", "b", "c"],
+        json!({
+            "initial_fen": MATE_IN_ONE_FEN,
+            "total_games": 3,
+            "move_time_sec": 10,
+            "record_formats": ["json"],
+            "parallel_games": 2,
+            "league": {"enabled": true, "name": "滚动测试", "legs": 1}
+        }),
+    );
+    let (ok, events, stderr) = run_case(&dir, &config, &[]);
+    assert!(ok, "rolling parallel failed: {stderr}");
+    let starts = of_type(&events, "game_start");
+    let ends = of_type(&events, "game_end");
+    assert_eq!(starts.len(), 3);
+    assert_eq!(ends.len(), 3);
+    let pos = |kind: &str, game: u64| {
+        events
+            .iter()
+            .position(|event| event["type"] == kind && event["game"] == game)
+            .unwrap_or_else(|| panic!("missing {kind} for game {game}"))
+    };
+    let end2 = pos("game_end", 2);
+    let start3 = pos("game_start", 3);
+    let end1 = pos("game_end", 1);
+    assert!(end2 < start3, "第 2 盘结束后才启动第 3 盘");
+    assert!(
+        start3 < end1,
+        "第 3 盘应在第 1 盘结束前就启动（滚动补位，不等整批结束）"
+    );
+    let progress: Vec<u64> = of_type(&events, "progress")
+        .iter()
+        .map(|event| event["finished_games"].as_u64().unwrap())
+        .collect();
+    assert_eq!(progress, vec![1, 2, 3], "成绩仍按赛程顺序提交");
+    let end = of_type(&events, "match_end")[0];
+    assert_eq!(end["finished_games"], 3);
+    assert_eq!(end["aborted"], false);
+    let _ = fs::remove_dir_all(dir);
+}

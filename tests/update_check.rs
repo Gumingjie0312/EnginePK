@@ -221,7 +221,7 @@ fn constants_point_at_the_enginepk_repository() {
     assert_eq!(REPO_URL, "https://github.com/Gumingjie0312/EnginePK");
     assert!(LATEST_RELEASE_API_URL
         .starts_with("https://api.github.com/repos/Gumingjie0312/EnginePK/releases"));
-    assert_eq!(env!("CARGO_PKG_VERSION"), "1.3.1");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "1.3.2");
 }
 
 /// 真实联网：拉取 GitHub Releases 最新正式版并与当前版本比较。
