@@ -6,7 +6,7 @@
 
 **跨平台中国象棋 UCI / UCCI 引擎对战器：原生窗口 + 独立 CLI。** 不内置任何引擎；用你自己的引擎做批量测试、联赛编排与棋谱复盘。
 
-> 当前版本 **1.3.3** · [更新日志](CHANGELOG.md) · [测试报告](docs/TEST_REPORT.md) · [下载最新版](https://github.com/Gumingjie0312/EnginePK/releases/latest)
+> 当前版本 **1.3.4** · [更新日志](CHANGELOG.md) · [测试报告](docs/TEST_REPORT.md) · [下载最新版](https://github.com/Gumingjie0312/EnginePK/releases/latest)
 
 ![EnginePK 主界面](docs/screenshots/gui-main.png)
 
@@ -37,7 +37,7 @@ EnginePK 本身不含棋力，它是**裁判 + 调度器**：
 - **计时**：局时、加秒、步时上限；原生 ponder / ponderhit / stop；暂停 / 继续 / 停止。
 - **统计**：Elo 差、95% 置信区间、LOS、逐对交手；SPRT 提前停止（恰好两个引擎）。
 - **开局**：自定义 FEN、文本 / XQB / OBK 开局库、随机开局；按 `parallel_games` 分组统一开局（每组 N 盘共用同一开局种子）。
-- **棋谱**：PGN / TXT / JSON；棋谱预览与逐步回放、历史棋谱、导入（PGN / JSON / FEN / TXT）、云库查询。
+- **棋谱**：PGN / TXT / JSON；棋谱预览与逐步回放、历史棋谱、导入（PGN / JSON / FEN / TXT，以及 XQB / OBK 开局库）、云库查询。
 - **日志**：每盘每引擎原始通信写入 `records/logs/`；超时 / 崩溃写入 `records/logs/crashes/` 诊断报告。
 - **界面**：4 套主题、7 种语言、模块可开关与移动；可增长区块带 `>` / `v` 收起开关。
 
@@ -104,7 +104,7 @@ cargo build --release --bins
 cargo test
 ```
 
-自动化测试 **104 项通过、2 项忽略**（联网的云库与 GitHub Releases 检查）。详见 [docs/TEST_REPORT.md](docs/TEST_REPORT.md) 与 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+自动化测试 **105 项通过、2 项忽略**（联网的云库与 GitHub Releases 检查）。详见 [docs/TEST_REPORT.md](docs/TEST_REPORT.md) 与 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
 ## 边界与许可
 

@@ -6,7 +6,7 @@
 
 **A cross-platform Xiangqi (Chinese chess) UCI / UCCI engine match runner: native window + standalone CLI.** It ships no engines — bring your own to run batch matches, leagues and record reviews.
 
-> Current version **1.3.3** · [Changelog](CHANGELOG.md) · [Test report](docs/TEST_REPORT.md) · [Download the latest release](https://github.com/Gumingjie0312/EnginePK/releases/latest)
+> Current version **1.3.4** · [Changelog](CHANGELOG.md) · [Test report](docs/TEST_REPORT.md) · [Download the latest release](https://github.com/Gumingjie0312/EnginePK/releases/latest)
 
 ![EnginePK main window](docs/screenshots/gui-main.png)
 
@@ -37,7 +37,7 @@ EnginePK has no playing strength of its own — it is the **referee + scheduler*
 - **Time control**: game time, increment, move-time limit; native ponder / ponderhit / stop; pause / resume / stop.
 - **Statistics**: Elo difference, 95% confidence interval, LOS, head-to-head; SPRT early stop (exactly two engines).
 - **Openings**: custom FEN, text / XQB / OBK opening books, random openings; openings are shared within each group of `parallel_games` games.
-- **Records**: PGN / TXT / JSON; in-app preview with step/auto replay, archived records, import (PGN / JSON / FEN / TXT), cloud database queries.
+- **Records**: PGN / TXT / JSON; in-app preview with step/auto replay, archived records, import (PGN / JSON / FEN / TXT, plus XQB / OBK opening books), cloud database queries.
 - **Logs**: raw per-engine communication in `records/logs/`; timeout / crash reports in `records/logs/crashes/`.
 - **UI**: 4 themes, 7 languages, modules can be toggled and moved; growing sections have `>` / `v` collapse toggles.
 
@@ -104,7 +104,7 @@ cargo build --release --bins
 cargo test
 ```
 
-Automated tests: **104 passed, 2 ignored** (the live cloud database and live GitHub Releases checks). See [docs/TEST_REPORT.md](docs/TEST_REPORT.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Automated tests: **105 passed, 2 ignored** (the live cloud database and live GitHub Releases checks). See [docs/TEST_REPORT.md](docs/TEST_REPORT.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Boundaries and licenses
 

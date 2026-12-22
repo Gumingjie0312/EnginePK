@@ -2655,8 +2655,8 @@ impl GuiApp {
                         128.0,
                     ))
                     .on_hover_text(i18n::t(
-                        "支持 .pgn（可多局）、.json、.fen、.txt；UTF-8",
-                        "Supports .pgn (multiple games), .json, .fen and .txt; UTF-8",
+                        "支持 .pgn（可多局）、.json、.fen、.txt，以及 .xqb / .obk 开局库",
+                        "Supports .pgn (multiple games), .json, .fen, .txt, plus .xqb / .obk opening books",
                     ))
                     .clicked()
                 {
@@ -2695,8 +2695,8 @@ impl GuiApp {
             });
             ui.label(
                 RichText::new(i18n::t(
-                    "支持：PGN（ICCS 坐标，可多局/Root FEN）、JSON（机斗棋谱或 FEN 数组）、FEN（每行一个）、TXT（机斗文本棋谱或 FEN 行）。",
-                    "Supported: PGN (ICCS, multiple games / InitialFEN), JSON (Game records or FEN arrays), FEN (one per line), TXT (text records or FEN lines).",
+                    "支持：PGN（ICCS 坐标，可多局/Root FEN）、JSON（机斗棋谱或 FEN 数组）、FEN（每行一个）、TXT（机斗文本棋谱或 FEN 行）；XQB / OBK 开局库（解码出的每个局面作为一条导入项）。",
+                    "Supported: PGN (ICCS, multiple games / InitialFEN), JSON (Game records or FEN arrays), FEN (one per line), TXT (text records or FEN lines); XQB / OBK opening books (each decoded position becomes one entry).",
                 ))
                     .size(10.5)
                     .color(p.faint),

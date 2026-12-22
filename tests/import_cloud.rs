@@ -184,3 +184,73 @@ fn online_cloud_query_returns_found_for_mate_position() {
     assert!(results[0].advantage >= 29_000);
     assert!(results[0].best_move_chinese.is_some());
 }
+
+fn hex_bytes(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+#[test]
+fn opening_book_xqb_and_obk_files_import_as_positions() {
+    use rusqlite::Connection;
+
+    let dir = std::env::temp_dir().join(format!("enginepk-import-book-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // XQB：book 表一行（Key 为标准初始局面键）。
+    let key1 = hex_bytes("CEB7CEF37AC801E079F7DF7DF00002EBAEBAEB02C004653A56939440");
+    let path = dir.join("sample.xqb");
+    {
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE book (id INTEGER PRIMARY KEY AUTOINCREMENT, Key BLOB, Move INTEGER, Score INTEGER, Win INTEGER, Draw INTEGER, Lost INTEGER, Valid INTEGER, Memo TEXT);
+                 CREATE TABLE information (name TEXT, value TEXT);
+                 INSERT INTO information VALUES ('type', 'xiangqi');",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO book (Key, Move, Valid, Memo) VALUES (?1, 30580, 1, '中炮')",
+                rusqlite::params![key1],
+            )
+            .unwrap();
+    }
+    let items = import_file(&path).unwrap();
+    assert_eq!(items.len(), 1, "XQB 开局库应解码为一个导入局面");
+    assert_eq!(items[0].index, 1);
+    assert_eq!(items[0].start_fen, INITIAL_FEN);
+    assert_eq!(items[0].final_fen, INITIAL_FEN);
+    assert!(items[0].moves.is_empty());
+    assert!(items[0].name.contains("XQB"));
+    assert!(items[0].name.contains("中炮"));
+
+    // OBK：bhobk 表一行（初始局面 Zobrist + h2e2 的 vmove）。
+    let path = dir.join("sample.obk");
+    {
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE bhobk (id INTEGER PRIMARY KEY AUTOINCREMENT, vkey, vmove INTEGER, vscore INTEGER, vwin INTEGER, vdraw INTEGER, vlost INTEGER, vvalid INTEGER, vmemo TEXT, vindex INTEGER);",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO bhobk (vkey, vmove, vvalid, vmemo) VALUES (?1, ?2, 1, '中炮')",
+                rusqlite::params![7_101_337_512_282_506_414_i64, 43687_i64],
+            )
+            .unwrap();
+    }
+    let items = import_file(&path).unwrap();
+    assert_eq!(items.len(), 1, "OBK 开局库应遍历出一个导入局面");
+    assert!(items[0].name.contains("OBK"));
+    // OBK 条目给的是 vkey 对应的局面（初始局面）；memo 进名称。
+    assert_eq!(items[0].start_fen, INITIAL_FEN);
+    assert!(items[0].name.contains("中炮"));
+    assert!(items[0].moves.is_empty());
+
+    fs::remove_dir_all(&dir).unwrap();
+}

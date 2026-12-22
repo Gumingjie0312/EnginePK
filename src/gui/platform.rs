@@ -32,8 +32,11 @@ pub fn pick_record_folder(current: &str) -> Option<PathBuf> {
 
 pub fn pick_record_file() -> Option<PathBuf> {
     FileDialog::new()
-        .set_title("导入棋谱或局面文件")
-        .add_filter("棋谱 / 局面", &["pgn", "json", "fen", "txt"])
+        .set_title("导入棋谱、局面或开局库文件")
+        .add_filter(
+            "棋谱 / 局面 / 开局库",
+            &["pgn", "json", "fen", "txt", "xqb", "obk", "book"],
+        )
         .add_filter("所有文件", &["*"])
         .pick_file()
 }
@@ -51,8 +54,11 @@ pub fn pick_opening_book_file() -> Option<PathBuf> {
 
 pub fn pick_record_files() -> Option<Vec<PathBuf>> {
     FileDialog::new()
-        .set_title("批量导入棋谱或局面文件（可多选）")
-        .add_filter("棋谱 / 局面", &["pgn", "json", "fen", "txt"])
+        .set_title("批量导入棋谱、局面或开局库文件（可多选）")
+        .add_filter(
+            "棋谱 / 局面 / 开局库",
+            &["pgn", "json", "fen", "txt", "xqb", "obk", "book"],
+        )
         .add_filter("所有文件", &["*"])
         .pick_files()
 }

@@ -1,6 +1,6 @@
 [package]
 name = "enginepk"
-version = "1.3.3"
+version = "1.3.4"
 edition = "2021"
 description = "机斗：跨平台、轻量、可扩展的中国象棋引擎对战软件（CLI + 原生窗口）"
 license = "MIT"

@@ -1,4 +1,5 @@
-//! 棋谱/局面导入：支持 FEN、TXT、机斗 JSON 棋谱与 ICCS 中国象棋 PGN（可含多局）。
+//! 棋谱/局面导入：支持 FEN、TXT、机斗 JSON 棋谱、ICCS 中国象棋 PGN（可含多局），
+//! 以及 XQB / OBK 开局库（解码出的每个局面作为一条导入项）。
 //!
 //! 导入结果只产出规范 FEN 与合法 ICCS 着法序列，不依赖窗口；可在 CLI、
 //! 自动化测试或以后其它前端中复用。
@@ -587,8 +588,45 @@ fn import_pgn(text: &str, source: &Path) -> Result<Vec<ImportedPosition>, String
     Ok(out)
 }
 
+/// 导入 XQB / OBK 开局库：把库中解码（并校验过合法）的局面作为普通导入项返回。
+/// 开局库是 SQLite 二进制库，不能按 UTF-8 文本读取，因此由扩展名单独分派。
+fn import_opening_book_file(path: &Path) -> Result<Vec<ImportedPosition>, String> {
+    let entries = crate::opening::load_book(path, INITIAL_FEN)?;
+    let name = stem_of(path);
+    let source = path.to_string_lossy().into_owned();
+    let out: Vec<ImportedPosition> = entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, entry)| ImportedPosition {
+            source: source.clone(),
+            index: index + 1,
+            name: format!("{name} · {}", entry.label),
+            result: None,
+            start_fen: entry.fen.clone(),
+            final_fen: entry.fen,
+            moves: Vec::new(),
+            info: RecordInfo::default(),
+        })
+        .collect();
+    if out.is_empty() {
+        return Err(format!(
+            "{} 中没有可导入的开局库局面（可能是加密 / 不兼容的 OBK，或起始局面不匹配）",
+            path.display()
+        ));
+    }
+    Ok(out)
+}
+
 /// 导入一个棋谱/局面文件。一个文件可包含多局，返回全部导入项。
+/// XQB / OBK 开局库也走这里（扩展名分派）。
 pub fn import_file(path: &Path) -> Result<Vec<ImportedPosition>, String> {
+    let extension = path
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(extension.as_str(), "xqb" | "obk" | "book") {
+        return import_opening_book_file(path);
+    }
     let metadata =
         fs::metadata(path).map_err(|error| format!("无法读取 {}：{error}", path.display()))?;
     if metadata.len() > MAX_IMPORT_BYTES {
@@ -600,10 +638,6 @@ pub fn import_file(path: &Path) -> Result<Vec<ImportedPosition>, String> {
     }
     let text = fs::read_to_string(path)
         .map_err(|error| format!("{} 不是 UTF-8 文本或无法读取：{error}", path.display()))?;
-    let extension = path
-        .extension()
-        .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
     let result = match extension.as_str() {
         "fen" => import_fen_lines(&text, path),
         "txt" => import_txt(&text, path),

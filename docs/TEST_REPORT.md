@@ -1,4 +1,4 @@
-# EnginePK 全功能测试报告（0.2.0 / 0.3.0 / 1.0.0 / 1.1.0 / 1.2.0 / 1.3.0 / 1.3.1 / 1.3.2 / 1.3.3）
+# EnginePK 全功能测试报告（0.2.0 / 0.3.0 / 1.0.0 / 1.1.0 / 1.2.0 / 1.3.0 / 1.3.1 / 1.3.2 / 1.3.3 / 1.3.4）
 
 - 测试日期：2026-12-21
 - 测试环境：Windows 11 专业版（NT 10.0.26300），x64；Rust 1.100.1 / Cargo 1.100.1（GNU 工具链）
@@ -292,3 +292,9 @@
 - `sync_parallel_focus` 不再裁剪 `parallel_games` 到 16 盘：并行总览按盘号列出本次任务全部对局（进行中 + 已完成）。
 - GUI 新增 `refresh_live_standings()`：在 `GameEnd`（焦点盘与后台盘两条路径）和 `Progress` 后，按 `completed_games` 的全部已完成盘重算 `scoreboard` 与 `match_stats`（Elo / 置信区间 / LOS），滚动并行下乱序完成的盘也能立即反映；Progress 到达后仍以官方值刷新。
 - 全量 `cargo test --all-targets`：**104 passed, 2 ignored**（GUI 状态逻辑无自动化用例，按代码走查 + 现有测试回归验证）。
+
+## 14. 1.3.4 增补：左侧棋谱导入支持 XQB / OBK 开局库
+
+- 全量 `cargo test --all-targets`：**105 passed, 2 ignored**。
+- 新增 `opening_book_xqb_and_obk_files_import_as_positions`（tests/import_cloud.rs）：临时 SQLite 分别构造 XQB `book` 表（初始局面 Key + Memo 中炮）与 OBK `bhobk` 表（初始局面 Zobrist + h2e2 vmove），`import::import_file` 返回 1 条局面项，start_fen / final_fen 为初始局面，名称含 XQB / OBK 与 memo，moves 为空。
+- 文件选择器 `pick_record_file` / `pick_record_files` 过滤器新增 xqb / obk / book，标题改为“棋谱 / 局面 / 开局库”；`src/import.rs::import_file` 按扩展名分发，`.xqb` / `.obk` / `.book` 走 `opening::load_book(path, INITIAL_FEN)`。
