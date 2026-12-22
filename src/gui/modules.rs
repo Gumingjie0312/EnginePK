@@ -343,12 +343,13 @@ impl GuiApp {
         let p = theme::p();
         let mut cancel = false;
         let mut confirm = false;
+        let mut discard = false;
         egui::Window::new(i18n::t("确认停止对战", "Confirm stop"))
             .collapsible(false)
             .resizable(false)
             .title_bar(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .default_width(450.0)
+            .default_width(560.0)
             .frame(
                 egui::Frame::new()
                     .fill(p.panel)
@@ -357,11 +358,11 @@ impl GuiApp {
                     .inner_margin(egui::Margin::same(16)),
             )
             .show(ctx, |ui| {
-                ui.set_width(440.0);
+                ui.set_width(540.0);
                 ui.label(
                     RichText::new(i18n::t(
-                        "停止对战并保存进度？",
-                        "Stop the match and save progress?",
+                        "停止对战？",
+                        "Stop the match?",
                     ))
                     .size(15.0)
                     .strong()
@@ -371,8 +372,8 @@ impl GuiApp {
                 ui.add(
                     egui::Label::new(
                         RichText::new(i18n::t(
-                            "已完成盘次的成绩、棋谱、积分榜与统计会保留；当前盘的局面和着法也会写入任务存档，下次打开软件可点“继续上次对局”。",
-                            "Finished results, records, standings and statistics are kept; the current board and moves are written to the resumable task file. After reopening, choose “Resume last match”.",
+                            "确认后会立即停止所有正在思考的引擎（包括并行批次中的每一盘）。\n• 停止并保存进度：保存已完成成绩与当前正在进行的棋谱（着法、盘面、剩余时间、评估），下次“继续上次对局”直接从当前盘面接着下。\n• 停止对战并不保存记录：丢弃当前任务存档与未完成棋谱，已归档的完整棋谱文件仍保留。",
+                            "Confirming immediately stops every thinking engine, including each game in a parallel batch.\n• Stop & save progress: save finished results plus every in-progress game (moves, board, remaining clocks, evaluations); Resume last match continues directly from the current positions.\n• Stop without saving: discard the task session and unfinished games; complete records already archived stay on disk.",
                         ))
                         .size(11.5)
                         .color(p.text_soft),
@@ -389,8 +390,8 @@ impl GuiApp {
                         ui.set_width(ui.available_width());
                         ui.label(
                             RichText::new(i18n::t(
-                                "提示：尚未结束的这一盘不会作为完整棋谱归档；续赛时会从该盘的起始局面重新开始。",
-                                "Note: the unfinished game is not archived as a complete record; it restarts from that game's initial position on resume.",
+                                "提示：未完成棋谱不会作为完整棋谱归档；但保存的进度在续赛时会从当前盘面和剩余时间接着下，完成后再照常导出完整棋谱。",
+                                "Note: an unfinished game is not archived as a complete record, but its saved progress resumes from the current position and clocks and is exported normally once finished.",
                             ))
                             .size(10.8)
                             .color(p.muted),
@@ -409,6 +410,18 @@ impl GuiApp {
                             confirm = true;
                         }
                         if ui
+                            .add(secondary_button(
+                                i18n::t(
+                                    "停止对战并不保存记录",
+                                    "Stop without saving",
+                                ),
+                                202.0,
+                            ))
+                            .clicked()
+                        {
+                            discard = true;
+                        }
+                        if ui
                             .add(secondary_button(i18n::t("继续对战", "Keep playing"), 98.0))
                             .clicked()
                         {
@@ -422,7 +435,11 @@ impl GuiApp {
         }
         if confirm {
             self.stop_confirm_open = false;
-            self.perform_stop();
+            self.perform_stop(true);
+        }
+        if discard {
+            self.stop_confirm_open = false;
+            self.perform_stop(false);
         }
     }
 
@@ -1898,42 +1915,64 @@ impl GuiApp {
                 format!("{} configured", self.config.engines.len()),
             ),
         );
-        ui.label(
-            RichText::new(i18n::t(
-                "勾选至少两个引擎。三个及以上自动两两轮战，先后手交替。",
-                "Select at least two engines. Three or more play a round robin; colors alternate between meetings.",
-            ))
+        let collapsed = self.section_collapsed("engines.list");
+        let mut toggle = false;
+        ui.horizontal_wrapped(|ui| {
+            if collapse_toggle_button(ui, collapsed) {
+                toggle = true;
+            }
+            if collapsed {
+                ui.label(
+                    RichText::new(i18n::pick(
+                        format!("{} 个引擎配置已收起", self.config.engines.len()),
+                        format!("{} engine profiles collapsed", self.config.engines.len()),
+                    ))
+                    .size(10.8)
+                    .color(theme::p().muted),
+                );
+            }
+        });
+        if !collapsed {
+            ui.label(
+                RichText::new(i18n::t(
+                    "勾选至少两个引擎。三个及以上自动两两轮战，先后手交替。",
+                    "Select at least two engines. Three or more play a round robin; colors alternate between meetings.",
+                ))
                 .size(11.0)
                 .color(theme::p().muted),
-        );
-        ui.add_space(4.0);
-        if self.config.engines.is_empty() {
-            self.empty_engines(ui);
-        } else {
-            let mut index = 0;
-            while index < self.config.engines.len() {
-                self.engine_card(ui, index);
-                ui.add_space(5.0);
-                index += 1;
+            );
+            ui.add_space(4.0);
+            if self.config.engines.is_empty() {
+                self.empty_engines(ui);
+            } else {
+                let mut index = 0;
+                while index < self.config.engines.len() {
+                    self.engine_card(ui, index);
+                    ui.add_space(5.0);
+                    index += 1;
+                }
+            }
+            let locked = self.is_locked();
+            let add_width = ui.available_width();
+            if ui
+                .add_enabled(
+                    !locked,
+                    secondary_button(i18n::t("＋  添加引擎", "+ Add engine"), add_width),
+                )
+                .on_hover_text(i18n::t(
+                    "选择本机其他 UCI 引擎；添加后自动探测选项",
+                    "Choose a UCI engine executable; its options are probed after adding",
+                ))
+                .clicked()
+            {
+                self.add_form = AddForm {
+                    open: true,
+                    ..Default::default()
+                };
             }
         }
-        let locked = self.is_locked();
-        let add_width = ui.available_width();
-        if ui
-            .add_enabled(
-                !locked,
-                secondary_button(i18n::t("＋  添加引擎", "+ Add engine"), add_width),
-            )
-            .on_hover_text(i18n::t(
-                "选择本机其他 UCI 引擎；添加后自动探测选项",
-                "Choose a UCI engine executable; its options are probed after adding",
-            ))
-            .clicked()
-        {
-            self.add_form = AddForm {
-                open: true,
-                ..Default::default()
-            };
+        if toggle {
+            self.toggle_section("engines.list");
         }
     }
 
@@ -2197,38 +2236,67 @@ impl GuiApp {
     }
 
     fn thoughts_module(&mut self, ui: &mut Ui) {
-        let available = ui.available_width();
-        if available < 620.0 {
-            let height = if self.config.ui.density == "compact" {
-                236.0
+        let p = theme::p();
+        let collapsed = self.section_collapsed("thoughts.panels");
+        let mut toggle = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(i18n::t("思考过程", "Thinking"))
+                    .size(13.0)
+                    .strong()
+                    .color(p.text),
+            );
+            if collapse_toggle_button(ui, collapsed) {
+                toggle = true;
+            }
+            if collapsed {
+                ui.label(
+                    RichText::new(i18n::t(
+                        "思考流已收起；展开可查看双方思考过程。",
+                        "Thinking streams are collapsed; expand to see both sides.",
+                    ))
+                    .size(10.8)
+                    .color(p.muted),
+                );
+            }
+        });
+        if !collapsed {
+            let available = ui.available_width();
+            if available < 620.0 {
+                let height = if self.config.ui.density == "compact" {
+                    236.0
+                } else {
+                    276.0
+                };
+                self.thought_panel(ui, Color::Red, available, height);
+                ui.add_space(8.0);
+                self.thought_panel(ui, Color::Black, available, height);
             } else {
-                276.0
-            };
-            self.thought_panel(ui, Color::Red, available, height);
-            ui.add_space(8.0);
-            self.thought_panel(ui, Color::Black, available, height);
-        } else {
-            let gap = 12.0;
-            let width = ((available - gap) / 2.0).floor();
-            let height = if self.config.ui.density == "compact" {
-                236.0
-            } else {
-                276.0
-            };
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for side in [Color::Red, Color::Black] {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(width, height),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_min_width(width);
-                            ui.set_max_width(width);
-                            self.thought_panel(ui, side, width, height);
-                        },
-                    );
-                }
-            });
+                let gap = 12.0;
+                let width = ((available - gap) / 2.0).floor();
+                let height = if self.config.ui.density == "compact" {
+                    236.0
+                } else {
+                    276.0
+                };
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for side in [Color::Red, Color::Black] {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(width, height),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_min_width(width);
+                                ui.set_max_width(width);
+                                self.thought_panel(ui, side, width, height);
+                            },
+                        );
+                    }
+                });
+            }
+        }
+        if toggle {
+            self.toggle_section("thoughts.panels");
         }
     }
 
@@ -2543,6 +2611,10 @@ impl GuiApp {
         let mut preview_archive: Option<usize> = None;
         let mut refresh_archive = false;
         let mut threshold = self.config.ui.cloud_score_threshold;
+        let archive_collapsed = self.section_collapsed("records.archive");
+        let imported_collapsed = self.section_collapsed("records.imported");
+        let cloud_collapsed = self.section_collapsed("records.cloud");
+        let mut toggle_cloud = false;
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
@@ -2603,6 +2675,9 @@ impl GuiApp {
                     .size(11.0)
                     .color(p.text_soft),
                 );
+                if collapse_toggle_button(ui, imported_collapsed) {
+                    self.toggle_section("records.imported");
+                }
             });
             ui.label(
                 RichText::new(i18n::t(
@@ -2623,7 +2698,7 @@ impl GuiApp {
                     );
                 }
             }
-            if !self.imported_positions.is_empty() {
+            if !imported_collapsed && !self.imported_positions.is_empty() {
                 ui.add_space(3.0);
                 ScrollArea::vertical()
                     .id_salt("enginepk_import_list")
@@ -2698,6 +2773,9 @@ impl GuiApp {
                     .size(10.5)
                     .color(p.faint),
                 );
+                if collapse_toggle_button(ui, archive_collapsed) {
+                    self.toggle_section("records.archive");
+                }
                 if ui
                     .small_button(i18n::t("刷新", "Refresh"))
                     .on_hover_text(i18n::t(
@@ -2709,6 +2787,7 @@ impl GuiApp {
                     refresh_archive = true;
                 }
             });
+            if !archive_collapsed {
             ui.label(
                 RichText::new(i18n::t(
                     "来自“棋谱”菜单里配置的红胜 / 黑胜 / 和棋文件夹；点“查看”即可在窗口内打开预览（PGN / JSON / TXT），无需先导入。",
@@ -2769,6 +2848,7 @@ impl GuiApp {
                             });
                         }
                     });
+            }
             }
             ui.add_space(5.0);
             ui.separator();
@@ -2855,7 +2935,19 @@ impl GuiApp {
                     .size(11.2)
                     .color(if filtered.is_empty() { p.muted } else { p.jade }),
                 );
-                if !filtered.is_empty() {
+                if collapse_toggle_button(ui, cloud_collapsed) {
+                    toggle_cloud = true;
+                }
+                if cloud_collapsed {
+                    ui.label(
+                        RichText::new(i18n::t(
+                            "云库结果已收起；展开可查看不平衡局面并载入棋盘。",
+                            "Cloud results are collapsed; expand to see unbalanced positions and load them.",
+                        ))
+                        .size(10.8)
+                        .color(p.faint),
+                    );
+                } else if !filtered.is_empty() {
                     ScrollArea::vertical()
                         .id_salt("enginepk_cloud_results")
                         .max_height(152.0)
@@ -2910,6 +3002,9 @@ impl GuiApp {
                 }
             }
         });
+        if toggle_cloud {
+            self.toggle_section("records.cloud");
+        }
         if threshold != self.config.ui.cloud_score_threshold {
             self.config.ui.cloud_score_threshold = threshold;
             self.dirty = true;
@@ -3581,11 +3676,19 @@ impl GuiApp {
     /// 批量统计设置：置信水平与 SPRT 参数（对局运行中不显示，避免中途改假设）。
     /// 并行批次总览：每盘一行（盘号、红黑、最后一步、状态）；点击“查看”只切换
     /// 聚焦盘，不复制或改写任何棋步。显示在主棋盘上方，方便同时观察多盘。
-    fn parallel_overview(&self, ui: &mut Ui) -> Option<u32> {
+    fn parallel_overview(&mut self, ui: &mut Ui) -> Option<u32> {
         if self.config.game.parallel_games <= 1 || self.parallel_games.len() <= 1 {
             return None;
         }
         let p = theme::p();
+        let collapsed = self.section_collapsed("board.parallel");
+        let in_progress_count = self
+            .parallel_games
+            .values()
+            .filter(|state| !state.finished)
+            .count();
+        let completed_count = self.parallel_games.len().saturating_sub(in_progress_count);
+        let mut toggle = false;
         let mut focus = None;
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -3599,109 +3702,138 @@ impl GuiApp {
                 ui.label(
                     RichText::new(i18n::pick(
                         format!(
-                            "本批 {} 盘 · 点击“查看”切换主棋盘 · 每批并行 {} 路",
-                            self.parallel_games.len(),
-                            self.config.game.parallel_games
+                            "● 进行中 {} 盘 · ✓ 已完成 {} 盘 · 每批并行 {} 路",
+                            in_progress_count, completed_count, self.config.game.parallel_games
                         ),
                         format!(
-                            "{} games in this batch · click View to switch the main board · {} parallel slots",
-                            self.parallel_games.len(),
-                            self.config.game.parallel_games
+                            "● {} in progress · ✓ {} finished · {} parallel slots",
+                            in_progress_count, completed_count, self.config.game.parallel_games
                         ),
                     ))
                     .size(10.5)
                     .color(p.muted),
                 );
+                if collapse_toggle_button(ui, collapsed) {
+                    toggle = true;
+                }
             });
-            for state in self.parallel_games.values() {
-                let is_focus = self.current_game == Some(state.game);
-                egui::Frame::new()
-                    .fill(if is_focus {
-                        p.card_selected
+            if collapsed {
+                ui.label(
+                    RichText::new(i18n::t(
+                        "并行对局已收起；展开可查看并切换每盘棋谱/盘面。",
+                        "Parallel games are collapsed; expand to view and switch each game.",
+                    ))
+                    .size(10.8)
+                    .color(p.faint),
+                );
+            } else {
+                // 进行中的盘排在前面并带琥珀色“进行中”徽标；已完成的盘
+                // 使用灰绿色“已完成”徽标与结果，便于一眼区分。
+                let mut states: Vec<&ParallelGameState> = self.parallel_games.values().collect();
+                states.sort_by_key(|state| (state.finished, state.game));
+                for state in states {
+                    let is_focus = self.current_game == Some(state.game);
+                    let done = state.finished;
+                    let (badge, badge_color) = if done {
+                        ("✓ 已完成", p.jade)
                     } else {
-                        Color32::TRANSPARENT
-                    })
-                    .corner_radius(4.0)
-                    .inner_margin(egui::Margin::symmetric(6, 3))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("#{:02}", state.game))
-                                    .size(10.5)
-                                    .monospace()
-                                    .color(if is_focus { p.jade } else { p.faint }),
-                            );
-                            ui.label(
-                                RichText::new(i18n::pick(
-                                    format!("第 {} 轮", state.round),
-                                    format!("R{}", state.round),
-                                ))
-                                .size(10.0)
-                                .color(p.faint),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(format!(
-                                        "{}  vs  {}",
-                                        state.red.name, state.black.name
-                                    ))
-                                    .size(11.0)
-                                    .color(p.text_soft),
-                                )
-                                .truncate(),
-                            );
-                            if let Some(last) = state.last_moves.last() {
-                                ui.label(
-                                    RichText::new(&last.notation)
-                                        .size(10.5)
-                                        .color(p.muted),
-                                );
-                            }
-                            let side_to_move = state.board_position.side_to_move();
-                            let (status, status_color) = if state.finished {
-                                (
-                                    state.result_label.clone(),
-                                    if state.result == Some(GameResult::RedWin) {
-                                        p.red_soft
-                                    } else if state.result == Some(GameResult::BlackWin) {
-                                        p.jade
-                                    } else {
-                                        p.text_soft
-                                    },
-                                )
+                        ("● 进行中", p.amber)
+                    };
+                    egui::Frame::new()
+                        .fill(if is_focus {
+                            p.card_selected
+                        } else if done {
+                            p.panel_alt
+                        } else {
+                            p.panel
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if is_focus {
+                                p.jade
+                            } else if done {
+                                p.border
                             } else {
-                                (
-                                    i18n::pick(
-                                        format!("{}行棋", side_to_move.label_zh()),
-                                        format!(
-                                            "{} to move",
-                                            if side_to_move == Color::Red {
-                                                "Red"
-                                            } else {
-                                                "Black"
-                                            }
-                                        ),
-                                    ),
-                                    p.text_soft,
-                                )
-                            };
-                            ui.label(RichText::new(status).size(10.5).color(status_color));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if is_focus {
+                                p.amber
+                            },
+                        ))
+                        .corner_radius(4.0)
+                        .inner_margin(egui::Margin::symmetric(6, 3))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("#{:02}", state.game))
+                                        .size(10.5)
+                                        .monospace()
+                                        .color(if is_focus { p.jade } else { p.faint }),
+                                );
+                                ui.label(
+                                    RichText::new(badge).size(10.2).strong().color(badge_color),
+                                );
+                                ui.label(
+                                    RichText::new(i18n::pick(
+                                        format!("第 {} 轮", state.round),
+                                        format!("R{}", state.round),
+                                    ))
+                                    .size(10.0)
+                                    .color(p.faint),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "{}  vs  {}",
+                                            state.red.name, state.black.name
+                                        ))
+                                        .size(11.0)
+                                        .color(p.text_soft),
+                                    )
+                                    .truncate(),
+                                );
+                                if let Some(last) = state.last_moves.last() {
                                     ui.label(
-                                        RichText::new(i18n::t("当前查看", "Viewing"))
-                                            .size(10.0)
-                                            .color(p.jade),
+                                        RichText::new(&last.notation).size(10.5).color(p.muted),
                                     );
-                                } else if ui.small_button(i18n::t("查看", "View")).clicked() {
-                                    focus = Some(state.game);
                                 }
+                                let side_to_move = state.board_position.side_to_move();
+                                let (status, status_color) = if done {
+                                    (state.result_label.clone(), p.text_soft)
+                                } else {
+                                    (
+                                        i18n::pick(
+                                            format!("{}行棋", side_to_move.label_zh()),
+                                            format!(
+                                                "{} to move",
+                                                if side_to_move == Color::Red {
+                                                    "Red"
+                                                } else {
+                                                    "Black"
+                                                }
+                                            ),
+                                        ),
+                                        p.text_soft,
+                                    )
+                                };
+                                ui.label(RichText::new(status).size(10.5).color(status_color));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if is_focus {
+                                        ui.label(
+                                            RichText::new(i18n::t("当前查看", "Viewing"))
+                                                .size(10.0)
+                                                .color(p.jade),
+                                        );
+                                    } else if ui.small_button(i18n::t("查看", "View")).clicked() {
+                                        focus = Some(state.game);
+                                    }
+                                });
                             });
                         });
-                    });
+                }
             }
         });
+        if toggle {
+            self.toggle_section("board.parallel");
+        }
         focus
     }
 
@@ -3935,6 +4067,8 @@ impl GuiApp {
 
     fn league_module(&mut self, ui: &mut Ui) {
         let p = theme::p();
+        let standings_collapsed = self.section_collapsed("league.standings");
+        let fixtures_collapsed = self.section_collapsed("league.fixtures");
         let locked = self.is_locked();
         let mut draft = self.config.game.league.clone();
         let mut apply = false;
@@ -4234,6 +4368,9 @@ impl GuiApp {
                         .strong()
                         .color(p.text_soft),
                 );
+                if collapse_toggle_button(ui, standings_collapsed) {
+                    self.toggle_section("league.standings");
+                }
                 ui.label(
                     RichText::new(i18n::t("胜 1 · 和 0.5 · 负 0", "Win 1 · Draw 0.5 · Loss 0"))
                         .size(10.5)
@@ -4274,7 +4411,7 @@ impl GuiApp {
                     .size(11.0)
                     .color(p.muted),
                 );
-            } else {
+            } else if !standings_collapsed {
                 egui::Grid::new("league_standings_grid")
                     .striped(true)
                     .num_columns(7)
@@ -4388,7 +4525,11 @@ impl GuiApp {
                         .size(10.5)
                         .color(p.faint),
                     );
+                    if collapse_toggle_button(ui, fixtures_collapsed) {
+                        self.toggle_section("league.fixtures");
+                    }
                 });
+                if !fixtures_collapsed {
                 ScrollArea::vertical()
                     .id_salt("league_fixture_scroll")
                     .auto_shrink([false, false])
@@ -4474,6 +4615,7 @@ impl GuiApp {
                                 });
                         }
                     });
+                }
             }
         });
         // 模块内的控件同样即时生效：勾选“启用联赛轮转编排”或改名称/赛制/
@@ -4613,13 +4755,17 @@ impl GuiApp {
     /// 双方的评分、差值倍率与最佳着法。实时统计面板与棋谱复盘共用此函数。
     pub(super) fn draw_evaluation_chart(
         ui: &mut Ui,
-        points: Vec<crate::events::EvaluationPoint>,
+        mut points: Vec<crate::events::EvaluationPoint>,
         current_step: Option<u32>,
         clickable: bool,
     ) -> Option<u32> {
         if points.is_empty() {
             return None;
         }
+        // 外部导入的 JSON 可能不按步数排序；先按 ply 归一化，避免折线来回
+        // 穿插形成的“锯齿”以及同一 x 上出现多个节点。
+        points.sort_by_key(|point| point.ply);
+        points.dedup_by_key(|point| point.ply);
         let p = theme::p();
         let desired = Vec2::new(ui.available_width().max(240.0), 172.0);
         let sense = if clickable {
@@ -4775,13 +4921,15 @@ impl GuiApp {
                 )
             })
             .collect();
-        for window in red_line.windows(2) {
+        // 用单调三次 Hermite（PCHIP）把相邻节点连成平滑曲线：曲线严格经过
+        // 每个真实节点，且不会在正值节点之间下冲到 0（也不会过冲超出相邻值）。
+        for window in smooth_chart_curve(&red_line).windows(2) {
             painter.line_segment(
                 [window[0], window[1]],
                 Stroke::new(1.8_f32, p.red_soft.gamma_multiply(0.82)),
             );
         }
-        for window in black_line.windows(2) {
+        for window in smooth_chart_curve(&black_line).windows(2) {
             painter.line_segment(
                 [window[0], window[1]],
                 Stroke::new(1.8_f32, p.jade.gamma_multiply(0.82)),
@@ -4900,6 +5048,8 @@ impl GuiApp {
 
     fn diagnostics_module(&mut self, ui: &mut Ui) {
         let p = theme::p();
+        let entries_collapsed = self.section_collapsed("logs.entries");
+        let mut toggle_entries = false;
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
@@ -4909,11 +5059,32 @@ impl GuiApp {
                         .strong()
                         .color(p.text),
                 );
+                ui.label(
+                    RichText::new(i18n::pick(
+                        format!("最近 {} 条", self.engine_diagnostics.len()),
+                        format!("latest {}", self.engine_diagnostics.len()),
+                    ))
+                    .size(10.5)
+                    .color(p.muted),
+                );
+                if collapse_toggle_button(ui, entries_collapsed) {
+                    toggle_entries = true;
+                }
                 let logs_dir = crate::engine_log::logs_dir(&self.config.resolved_output_dir(&self.base_dir));
                 if ui.small_button(i18n::t("打开日志目录", "Open logs folder")).clicked() {
                     self.open_directory(&logs_dir);
                 }
             });
+            if entries_collapsed {
+                ui.label(
+                    RichText::new(i18n::t(
+                        "日志与诊断已收起；展开后可查看每条崩溃诊断、最近输出和日志文件。",
+                        "Logs and diagnostics are collapsed; expand to see crash reports, recent output and log files.",
+                    ))
+                    .size(10.8)
+                    .color(p.faint),
+                );
+            } else {
             let locked = self.is_locked();
             let mut enabled = self.config.game.engine_logs;
             let toggle = ui
@@ -5059,7 +5230,11 @@ impl GuiApp {
             if let Some(path) = open_file {
                 self.open_file_path(Path::new(&path));
             }
+            }
         });
+        if toggle_entries {
+            self.toggle_section("logs.entries");
+        }
     }
 }
 
@@ -5081,6 +5256,76 @@ fn point_to_segment_distance(point: egui::Pos2, start: egui::Pos2, end: egui::Po
     point.distance(start + segment * t)
 }
 
+/// 单调三次 Hermite 插值（Fritsch–Carlson / PCHIP）。用于把局势图的离散
+/// 评估节点连成平滑曲线：曲线经过所有真实节点，不越过相邻节点的值域，
+/// 因此正值评估之间不会出现过冲/下探到 0 的假节点。
+fn smooth_chart_curve(nodes: &[egui::Pos2]) -> Vec<egui::Pos2> {
+    if nodes.len() < 3 {
+        return nodes.to_vec();
+    }
+    let n = nodes.len();
+    let mut h = Vec::with_capacity(n - 1);
+    let mut delta = Vec::with_capacity(n - 1);
+    for pair in nodes.windows(2) {
+        let dx = pair[1].x - pair[0].x;
+        h.push(dx);
+        delta.push(if dx.abs() > f32::EPSILON {
+            (pair[1].y - pair[0].y) / dx
+        } else {
+            0.0
+        });
+    }
+    let mut slopes = vec![0.0_f32; n];
+    let endpoint = |h0: f32, h1: f32, d0: f32, d1: f32| -> f32 {
+        if h0 + h1 <= f32::EPSILON {
+            return 0.0;
+        }
+        let mut value = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
+        if value.signum() != d0.signum() {
+            value = 0.0;
+        } else if d0.signum() != d1.signum() && value.abs() > 3.0 * d0.abs() {
+            value = 3.0 * d0;
+        }
+        value
+    };
+    slopes[0] = endpoint(h[0], h[1], delta[0], delta[1]);
+    slopes[n - 1] = endpoint(h[n - 2], h[n - 3], delta[n - 2], delta[n - 3]);
+    for i in 1..n - 1 {
+        if delta[i - 1] == 0.0 || delta[i] == 0.0 || delta[i - 1].signum() != delta[i].signum() {
+            slopes[i] = 0.0;
+        } else {
+            let w1 = 2.0 * h[i] + h[i - 1];
+            let w2 = h[i] + 2.0 * h[i - 1];
+            slopes[i] = (w1 + w2) / (w1 / delta[i - 1] + w2 / delta[i]);
+        }
+    }
+    const SAMPLES_PER_SEGMENT: usize = 12;
+    let mut out = Vec::with_capacity((n - 1) * SAMPLES_PER_SEGMENT + 1);
+    for i in 0..n - 1 {
+        if h[i] <= f32::EPSILON {
+            out.push(nodes[i]);
+            continue;
+        }
+        out.push(nodes[i]);
+        for step in 1..SAMPLES_PER_SEGMENT {
+            let t = step as f32 / SAMPLES_PER_SEGMENT as f32;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+            let h10 = t3 - 2.0 * t2 + t;
+            let h01 = -2.0 * t3 + 3.0 * t2;
+            let h11 = t3 - t2;
+            let y = h00 * nodes[i].y
+                + h10 * h[i] * slopes[i]
+                + h01 * nodes[i + 1].y
+                + h11 * h[i] * slopes[i + 1];
+            out.push(egui::pos2(nodes[i].x + h[i] * t, y));
+        }
+    }
+    out.push(nodes[n - 1]);
+    out
+}
+
 /// 在评估序列中找出相邻两点评分变化（以兵/百分计）最大的一处，返回其 ply。
 pub(super) fn biggest_evaluation_swing(
     points: &[crate::events::EvaluationPoint],
@@ -5093,4 +5338,57 @@ pub(super) fn biggest_evaluation_swing(
         }
     }
     best
+}
+
+#[cfg(test)]
+mod chart_smoothing_tests {
+    use super::*;
+
+    #[test]
+    fn chart_smoothing_passes_every_node_without_dropping_to_zero() {
+        let nodes = vec![
+            egui::pos2(0.0, 100.0),
+            egui::pos2(10.0, 106.0),
+            egui::pos2(20.0, 100.0),
+            egui::pos2(30.0, 94.0),
+            egui::pos2(40.0, 101.0),
+        ];
+        let curve = smooth_chart_curve(&nodes);
+        assert!(
+            curve.len() > nodes.len(),
+            "应插值出比原始节点更密的平滑曲线"
+        );
+        for node in &nodes {
+            assert!(
+                curve
+                    .iter()
+                    .any(|point| (point.x - node.x).abs() < 0.01
+                        && (point.y - node.y).abs() < 0.01),
+                "曲线必须经过每个真实节点: {node:?}"
+            );
+        }
+        let lowest = curve
+            .iter()
+            .map(|point| point.y)
+            .fold(f32::INFINITY, f32::min);
+        let highest = curve
+            .iter()
+            .map(|point| point.y)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            lowest >= 94.0 - 0.01 && highest <= 106.0 + 0.01,
+            "PCHIP 不应在正值节点之间过冲到 0：y ∈ [{lowest}, {highest}]"
+        );
+        let flat = vec![
+            egui::pos2(0.0, 50.0),
+            egui::pos2(5.0, 50.0),
+            egui::pos2(10.0, 50.0),
+        ];
+        assert!(
+            smooth_chart_curve(&flat)
+                .iter()
+                .all(|point| (point.y - 50.0).abs() < 0.001),
+            "持平节点应保持水平，不应掉到 0"
+        );
+    }
 }

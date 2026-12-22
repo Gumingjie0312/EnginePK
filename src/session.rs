@@ -6,8 +6,8 @@
 //! 生成 `enginepk run --resume <FILE>` 所需的续赛状态。
 
 use crate::config::{AppConfig, GameConfig};
-use crate::events::{EngineBrief, GameResult, ScoreRow};
-use crate::match_runner::ResumeState;
+use crate::events::{EngineBrief, EvaluationPoint, GameResult, ResumeMove, ScoreRow};
+use crate::match_runner::{PartialGameResume, ResumeState};
 use crate::stats::GameRecord;
 use crate::variant::Color;
 use serde::{Deserialize, Serialize};
@@ -100,6 +100,9 @@ pub struct SessionCurrentGame {
     pub clocks_ms: [u64; 2],
     /// 最后一着之后的局面（用于恢复棋盘显示）。
     pub board_fen: String,
+    /// 已经保存的评估曲线（续下时恢复局势图）。
+    #[serde(default)]
+    pub evaluations: Vec<EvaluationPoint>,
     /// 这一盘是否已经下完（有 GameEnd）。
     pub ended: bool,
 }
@@ -128,6 +131,9 @@ pub struct MatchSession {
     pub results: Vec<GameRecord>,
     /// 最后一次保存时间（本地时间字符串，仅用于展示）。
     pub saved_at: String,
+    /// 停止/异常退出时仍在进行的未完成棋谱（并行批次可同时有多盘）。
+    #[serde(default)]
+    pub partial_games: Vec<SessionCurrentGame>,
 }
 
 impl Default for MatchSession {
@@ -149,6 +155,7 @@ impl Default for MatchSession {
             current_game: None,
             results: Vec::new(),
             saved_at: String::new(),
+            partial_games: Vec::new(),
         }
     }
 }
@@ -234,6 +241,30 @@ impl MatchSession {
 
     /// 把存档里已完成的成绩转换为 CLI 续赛状态。
     pub fn resume_state(&self) -> ResumeState {
+        let mut partial_games: Vec<PartialGameResume> = self
+            .partial_games
+            .iter()
+            .filter(|game| {
+                !game.ended
+                    && game.game > self.finished_games
+                    && game.game <= self.total_games
+                    && !game.moves.is_empty()
+            })
+            .map(Self::partial_from_current)
+            .collect();
+        // 兼容旧存档：旧版没有 partial_games 字段，但 current_game 中已有当前
+        // 盘的着法/局面/计时；若它尚未结束，就当作未完成棋谱从当前盘面续下。
+        if let Some(current) = &self.current_game {
+            if !current.ended
+                && current.game > self.finished_games
+                && current.game <= self.total_games
+                && !current.moves.is_empty()
+                && !partial_games.iter().any(|g| g.game == current.game)
+            {
+                partial_games.push(Self::partial_from_current(current));
+            }
+        }
+        partial_games.sort_by_key(|game| game.game);
         ResumeState {
             finished_games: self.finished_games,
             decided: self.decided,
@@ -244,6 +275,31 @@ impl MatchSession {
             scoreboard: self.scoreboard.clone(),
             elapsed_ms: self.elapsed_ms,
             results: self.results.clone(),
+            partial_games,
+        }
+    }
+
+    fn partial_from_current(current: &SessionCurrentGame) -> PartialGameResume {
+        PartialGameResume {
+            game: current.game,
+            initial_fen: if current.initial_fen.trim().is_empty() {
+                crate::variant::xiangqi::INITIAL_FEN.to_string()
+            } else {
+                current.initial_fen.clone()
+            },
+            moves: current
+                .moves
+                .iter()
+                .map(|mv| ResumeMove {
+                    ply: mv.ply,
+                    side: mv.side,
+                    uci: mv.uci.clone(),
+                    notation: mv.notation.clone(),
+                    check: mv.check,
+                })
+                .collect(),
+            clocks_ms: current.clocks_ms,
+            evaluations: current.evaluations.clone(),
         }
     }
 }

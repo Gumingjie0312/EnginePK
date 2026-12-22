@@ -127,6 +127,16 @@ pub struct EvaluationPoint {
     pub best_notation: Option<String>,
 }
 
+/// 停止时保存的未完成棋谱着法快照（供“继续上次对局”从当前盘面续下）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeMove {
+    pub ply: u32,
+    pub side: Color,
+    pub uci: String,
+    pub notation: String,
+    pub check: bool,
+}
+
 impl EvaluationPoint {
     /// 把 `cp N` / `mate N` 字符串（行棋方视角）转为红方视角。
     pub fn from_score(score: &str, side: Color, ply: u32, depth: Option<u32>) -> Option<Self> {
@@ -233,6 +243,15 @@ pub enum MatchEvent {
         #[serde(default)]
         opening: Option<String>,
         time_control: TimeControlBrief,
+        /// 续下未完成棋谱时：已经走过的着法快照；新对局为空。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        resume_moves: Vec<ResumeMove>,
+        /// 续下时恢复评估曲线。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        resume_evaluations: Vec<EvaluationPoint>,
+        /// 续下时恢复双方剩余时间（毫秒）；新对局为 None。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_clocks_ms: Option<[u64; 2]>,
     },
     EngineReady {
         game: u32,

@@ -1,10 +1,11 @@
-# EnginePK 全功能测试报告（0.2.0 / 0.3.0 / 1.0.0 / 1.1.0 / 1.2.0）
+# EnginePK 全功能测试报告（0.2.0 / 0.3.0 / 1.0.0 / 1.1.0 / 1.2.0 / 1.3.0）
 
 - 测试日期：2026-12-21
 - 测试环境：Windows 11 专业版（NT 10.0.26300），x64；Rust 1.100.1 / Cargo 1.100.1（GNU 工具链）
 - 被测版本：0.2.0 全功能基线；0.3.0 增补（版本显示 + 检查更新）见第 6 节；1.0.0 增补（图标全链路接入 + 引擎思考箭头）见第 7 节。均为 release 构建。
 - 1.1.0 增补（批量统计/SPRT、开局库与随机开局、UCCI、评估曲线与复盘、引擎日志与崩溃诊断、安装包）见第 8 节。
 - 1.2.0 增补（并行对局、联赛编排与关系图、停止确认与任务保存、全页设置、NPS/引擎卡片优化）见第 9 节。
+- 1.3.0 增补（停止三分支与立即停引擎、未完成棋谱续下、皮卡鱼提前 ponder bestmove、列表收起/日志置底、并行状态区分）见第 10 节。
 - 结论：**通过**。0.2.0：自动化测试 59 项通过 + 1 项联网测试（单独运行通过，合计 60 项通过）；CLI 黑盒矩阵 72 项断言全部通过；GUI 全部功能按清单实跑通过。测试期间发现 1 个真实缺陷（“棋谱”设置文件夹文本框不保存输入），已修复、回归并纳入该版本。
 - 0.3.0 增补：新增 `tests/update_check.rs`（7 通过 + 1 联网 ignored）；全量 `cargo test --all-targets` 为 **66 项通过、2 项忽略**（两项联网测试单独运行均通过，合计 68 项通过）；`enginepk check-update` 与 GUI 检查更新实跑通过（最新版本 / 发现新版本 / 失败三种状态），详见第 6 节。
 
@@ -235,7 +236,7 @@
 
 ### 8.1 自动化测试
 
-- `cargo test --all-targets`：**96 passed, 2 ignored**（忽略项仍为联网云库与联网 GitHub Releases 检查）。
+- `cargo test --all-targets`：**100 passed, 2 ignored**（忽略项仍为联网云库与联网 GitHub Releases 检查）。
 - 新增单元测试：`stats.rs`（Elo 0.75 ≈ +190.85、置信区间/LOS、全胜全负、SPRT 上下界与全和棋）、`opening.rs`（FEN/moves 解析、坏行报错、确定性随机、盘间变化、配置校验）、`engine::protocol`（UCI/UCCI 握手与 `go wtime/btime` vs `go time/opptime`）、`engine_log`（日志尾部与崩溃报告内容）。
 - 新增端到端测试（`tests/engine_flow.rs`）：`probe --protocol ucci` 探测并以 UCCI 红方 + UCI 黑方完成整盘；随机开局同种子两次运行一致且不同于标准开局、开局库报告标签；SPRT 在两引擎全胜场景提前结束并输出 `stats.sprt.decision=accept_h1`；JSON 棋谱含 `evaluations` 且 `RecordView` 可回读；引擎崩溃写出 `.log` 与 `_crash.txt` 诊断。
 - 续赛测试：`ResumeState.results` / `MatchSession.results` 持久化逐盘结果，续赛后逐对统计和 SPRT 与完整运行一致；旧存档缺少 `results` 时按空列表兼容。日志目录 `records/logs` 不干扰“未完成盘次不新增棋谱”的断言。
@@ -255,11 +256,19 @@
 
 ## 9. 1.2.0 增补：双箭头、双视角局势图、NPS 悬停、引擎联赛、并行对局与全页设置
 
-- **自动化**：`cargo test --all-targets` 为 **96 passed, 2 ignored**；`schedule.rs` 覆盖圆桌轮转/场次校验；`config_ui.rs` 覆盖联赛与并行盘数校验、随机开局/相对开局库快照；`engine_flow.rs` 新增 `parallel_batches_are_interleaved_but_committed_in_schedule_order`：两引擎 `--parallel-games 3` 时首批 3 个 GameStart 都早于首个 GameEnd、5 盘 GameStart/GameEnd 编号唯一、Progress 始终 1,2,3,4,5、红黑归属与棋谱路径不串；三引擎单循环联赛 `parallel_games=2` 时前两盘同时开始、Progress 1,2,3、积分总和与 3 盘 × 2 引擎一致。
+- **自动化**：`cargo test --all-targets` 为 **100 passed, 2 ignored**；`schedule.rs` 覆盖圆桌轮转/场次校验；`config_ui.rs` 覆盖联赛与并行盘数校验、随机开局/相对开局库快照；`engine_flow.rs` 新增 `parallel_batches_are_interleaved_but_committed_in_schedule_order`：两引擎 `--parallel-games 3` 时首批 3 个 GameStart 都早于首个 GameEnd、5 盘 GameStart/GameEnd 编号唯一、Progress 始终 1,2,3,4,5、红黑归属与棋谱路径不串；三引擎单循环联赛 `parallel_games=2` 时前两盘同时开始、Progress 1,2,3、积分总和与 3 盘 × 2 引擎一致。
 - **界面验证**：并行调试 GUI 实拍显示“并行对局 本批 2 盘”总览（#01 当前查看、#02 查看按钮/最后一步/行棋方），焦点盘保留自己的棋盘与两枚引擎箭头；联赛实拍显示积分榜、4 引擎对战关系图（亮蓝进行中/灰待赛/已完成）与节点分数。关系图点击逻辑为 `league_relation_graph -> open_game_view -> focus_parallel_game / open_record_file`，聚焦切换不共享棋步/思考/计时字段。QA 自捕获驱动交付前已移除。
-- **记录查看统一与局势图竖针/点击验证**：`preferred_history_record_path` 与 `preferred_record_path`（JSON 优先回退）把“对局记录”的查看切到与下方“历史棋谱”相同的归档文件和 `open_record_file`。`draw_evaluation_chart(ui, points, current_step, clickable) -> Option<u32>` 横轴按步数（`ply-1`），统计传 `last_moves.len()`、复盘传 `step`；实拍 debug GUI（仅统计模块、单盘）显示右侧琥珀色竖针、当前点红/蓝圆环、右上角 `当前分数 红方视角 +0.22 · 黑方视角 -0.22`，走子后针随当前步移动到右侧。预览图表点击返回目标 step 直接定位；统计图表点击经 `open_current_game_review_at` 打开当前对局只读预览并定位，不改主棋盘。所有 8 处 `hover_position_preview` 调用链都追加 `PointingHand` 光标（仅样式，无点击动作）。修复 Linux/macOS 发布 CI：`tests/config_ui.rs` 开局快照测试改用系统临时目录绝对路径；本地 96 项通过。QA 自捕获驱动交付前已移除。
+- **局势图平滑验证**：`smooth_chart_curve` 用 Fritsch–Carlson 端点修正 + 内部加权调和平均的 PCHIP 插值（每段 12 个采样点）。`chart_smoothing_passes_every_node_without_dropping_to_zero` 验证：曲线经过 5 个真实节点；节点 y∈[94,106] 的曲线不越过该值域（正值不出现 0）；平坦 50 节点保持水平。图表绘制前还按 ply 排序去重，避免导入 JSON 顺序错乱产生锯齿。
+- **记录查看统一与局势图竖针/点击验证**：`preferred_history_record_path` 与 `preferred_record_path`（JSON 优先回退）把“对局记录”的查看切到与下方“历史棋谱”相同的归档文件和 `open_record_file`。`draw_evaluation_chart(ui, points, current_step, clickable) -> Option<u32>` 横轴按步数（`ply-1`），统计传 `last_moves.len()`、复盘传 `step`；实拍 debug GUI（仅统计模块、单盘）显示右侧琥珀色竖针、当前点红/蓝圆环、右上角 `当前分数 红方视角 +0.22 · 黑方视角 -0.22`，走子后针随当前步移动到右侧。预览图表点击返回目标 step 直接定位；统计图表点击经 `open_current_game_review_at` 打开当前对局只读预览并定位，不改主棋盘。所有 8 处 `hover_position_preview` 调用链都追加 `PointingHand` 光标（仅样式，无点击动作）。修复 Linux/macOS 发布 CI：`tests/config_ui.rs` 开局快照测试改用系统临时目录绝对路径；本地 100 项通过。QA 自捕获驱动交付前已移除。
 - **XQB / OBK 与并行统一开局验证**：新增 `rusqlite` bundled；`xqb_keys_decode_to_legal_positions_and_load_from_sqlite` 用 xqbook 示例 key 断言解码为初始局面和 `1c2c4` 局面并从 SQLite `book` 表读取；`obk_zobrist_matches_known_initial_key_and_import_traverses_book` 断言初始键 `7101337512282506414` 与公开已知值一致，并创建 `bhobk` 表（3 个节点）从初始局面 BFS 遍历得到 3 个开局、读取 memo 标签；`parallel_batch_shares_the_same_random_opening_seed` 与 `parallel_batch_shares_one_random_opening_and_next_batch_reseeds` 验证同一并行批次每盘 `GameStart.initial_fen` 和随机走法相同（后续盘标签含“本批统一”），下一批按新批首重新抽取；另更新 GUI/CLI 帮助与文件选择器 XQB/OBK 过滤。QA 自捕获驱动交付前已移除。
+- **停止三分支与未完成棋谱续下验证**：`partial_games_resume_from_current_position_and_clocks` 用并行 3 盘的基准对局取每盘前两步构造 `ResumeState.partial_games`，续赛后 3 个 GameStart 都带 `resume_moves`（2 步），不出现 ply1/2 的 MovePlayed，首个新着为 ply3，首个 TurnStart 恢复保存的 15,000/16,000 ms，最终完成 3 盘；`session_resume_state_carries_partial_games_and_legacy_current_game` 验证多盘 partial_games 排序/去重、旧存档 current_game 回退及 ended 过滤。
+- **Pikafish 提前 ponder bestmove 回归**：`early_ponder_bestmove_is_kept_for_the_next_turn` 用 mock `--early-ponder-at` 在 `go ponder` 后立刻返回 bestmove，确认 runner 将其暂存并在预测命中时直接采用、不产生超时；此前的 `resume_session`/`engine_flow`/`config_ui` 全量 100 项通过。
 - **顶部设置页与联赛编排验证**：debug GUI 实拍确认点击“对战”后，顶栏以下显示全高度设置页面，五个分组（赛制、开局方式、时间控制、对局选项、当前棋规说明）全部完整可见且底部留白充足，右上“收起设置”按钮可用；顶栏新增“联赛”选项卡，页面显示启用勾选框、名称、赛制下拉、并行盘数、已启用摘要（4 位棋手·3 轮·6 场·并行 2 盘）与“开始联赛”按钮。`menu_league` 与 `league_module` 均改为改动即刻写回配置（`changed`/`draft != applied` → 自动 apply），解决“点启用没反应”。QA 自捕获驱动交付前已移除。
 - **本轮界面验证**：debug GUI 实拍确认对战设置已重排为分组卡片（赛制、开局方式、时间控制…），开局方式显示“关闭（初始局面）/ 开局库 / 随机开局”三段按钮且“随机开局”选中时显示随机半回合数与种子；停止确认框（标题“停止对战并保存进度？”、继续对战/停止并保存进度按钮、任务保存与当前盘重开提示）版式紧凑。QA 自捕获驱动交付前已移除。开启下拉弹层后的选项点击修复由 `any_popup_open` 判断与 `selectable_value` 开局按钮共同覆盖；配置快照端到端测试仍验证随机/相对开局库在 GUI 运行路径实际生效。
 - **实拍验证**（debug GUI + 临时自捕获驱动，交付前已完全移除）：石墨主题主界面显示左右两枚引擎箭头（红方虚线、黑方当前搜索实线）、红/黑方思考模块内独立 NPS 框读数 `1.56M` / `2.55M`（k/M 紧凑格式）、更紧凑的左侧引擎卡片与原生风格顶栏；“对战”菜单可滚动并显示“随机开局（随机走 N 步）”、半回合数与种子；联赛模块显示赛事流程、当前联赛、积分榜、分轮赛程/结果；统计模块的当前盘双视角局势图显示红/蓝两条折线及左右刻度。截图保存在临时验证目录，未纳入发布包。
 - **行为说明**：当前行棋方箭头为实线（搜索主变首选着）；另一方保留上一手首选着作为虚线参考；启用后台思考时，后台方显示 PV 第二着推演的预计应着。落子动画 220–240ms 缓出，目标交点带外圈落点；暂停/停止/终局不显示箭头，换盘/加载局面不播放动画。联赛开启时总盘数自动更改为 `legs × n(n-1)/2`，用户修改循环次数后必须点击“应用联赛设置”才生效。
+
+## 10. 1.3.0 增补：停止三分支、未完成棋谱续下、皮卡鱼修复与界面收起
+
+- **自动化**：`cargo test --all-targets` 为 **100 passed, 2 ignored**。新增 `session_resume_state_carries_partial_games_and_legacy_current_game`（多盘未完成棋谱随存档保存、排序去重、旧存档 `current_game` 回退、`ended` 过滤）、`parallel_partial_games_resume_from_current_position_and_clocks`（并行 3 盘取基准前两步构造 `partial_games`，续赛 3 个 GameStart 均带 2 步 `resume_moves`，无 ply1/2 的 MovePlayed，首个新着为 ply3，首个 TurnStart 恢复 15,000/16,000 ms，最终完成 3 盘）、`early_ponder_bestmove_is_kept_for_the_next_turn`（mock `--early-ponder-at`，`go ponder` 后立即返回 bestmove，runner 暂存并在预测命中时直接采用，不产生超时/错误事件）；`config_ui` 新增“诊断模块默认置底 + 旧顺序归一化置底”断言。
+- **手工验证**：两个解压目录的实际对局产生 `logs/crashes` 后，用日志中的真实局面单独运行最新 Pikafish，确认 `go ponder` 后约 3ms 即返回 bestmove（不再等 ponderhit/stop），与修复后行为一致；`enginepk.exe --version` 输出 `enginepk 1.3.0`。

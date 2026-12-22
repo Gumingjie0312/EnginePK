@@ -2,8 +2,8 @@
 //! 窗口任务存档可读写、可判断是否可续赛；旧版临时目录里的棋谱可找回。
 
 use enginepk::config::{AppConfig, GameConfig};
-use enginepk::events::{GameResult, ScoreRow};
-use enginepk::match_runner::ResumeState;
+use enginepk::events::{GameResult, ResumeMove, ScoreRow};
+use enginepk::match_runner::{PartialGameResume, ResumeState};
 use enginepk::session::{
     recover_records_from, MatchSession, SessionCurrentGame, SessionGameRow, SessionMove,
     SessionStatus, SESSION_FILE_NAME, SESSION_SCHEMA_VERSION,
@@ -169,6 +169,7 @@ fn resume_runs_only_remaining_games_and_carries_cumulative_stats() {
         scoreboard: scoreboard.clone(),
         elapsed_ms: 4321,
         results: Vec::new(),
+        partial_games: Vec::new(),
     };
     resume.validate(4).unwrap();
 
@@ -381,6 +382,7 @@ fn match_session_roundtrips_and_reports_resumability() {
         }],
         clocks_ms: [29_000, 30_000],
         board_fen: "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C2C4/9/RNBAKABNR b - - 1 1".into(),
+        evaluations: Vec::new(),
         ended: false,
     });
     session.save(&path).unwrap();
@@ -522,4 +524,169 @@ fn app_config_is_not_confused_with_session_config() {
     assert_eq!(minimal.version, SESSION_SCHEMA_VERSION);
     assert_eq!(minimal.status, SessionStatus::Active);
     assert!(minimal.can_resume());
+}
+
+#[test]
+fn session_resume_state_carries_partial_games_and_legacy_current_game() {
+    let initial_fen = "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1";
+    let partial = |game: u32| SessionCurrentGame {
+        game,
+        round: 1,
+        total_games: 4,
+        red: None,
+        black: None,
+        initial_fen: initial_fen.into(),
+        moves: vec![SessionMove {
+            ply: 1,
+            side: Color::Red,
+            uci: "b2e2".into(),
+            notation: "炮八平五".into(),
+            check: false,
+        }],
+        clocks_ms: [12_000, 13_000],
+        board_fen: "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C2C4/9/RNBAKABNR b - - 1 1".into(),
+        evaluations: Vec::new(),
+        ended: false,
+    };
+    let mut session = MatchSession {
+        total_games: 4,
+        current_game: Some(partial(2)),
+        partial_games: vec![partial(1), partial(2)],
+        ..Default::default()
+    };
+    let state = session.resume_state();
+    assert_eq!(
+        state
+            .partial_games
+            .iter()
+            .map(|game| game.game)
+            .collect::<Vec<_>>(),
+        vec![1, 2],
+        "并行批次的所有未完成盘都要随续赛状态保存，且当前盘不重复"
+    );
+    assert_eq!(state.partial_games[0].moves[0].uci, "b2e2");
+    assert_eq!(state.partial_games[0].clocks_ms, [12_000, 13_000]);
+
+    // 旧版 session 只有 current_game：仍能从它构造未完成棋谱续下。
+    session.partial_games.clear();
+    let legacy = session.resume_state();
+    assert_eq!(legacy.partial_games.len(), 1);
+    assert_eq!(legacy.partial_games[0].game, 2);
+    assert_eq!(legacy.partial_games[0].initial_fen, initial_fen);
+    // 若这盘已经结束，则不再当成未完成棋谱。
+    session.current_game.as_mut().unwrap().ended = true;
+    assert!(session.resume_state().partial_games.is_empty());
+}
+
+#[test]
+fn parallel_partial_games_resume_from_current_position_and_clocks() {
+    let dir = temp_case("resume-partial-parallel");
+    let baseline_dir = dir.join("baseline");
+    fs::create_dir_all(&baseline_dir).unwrap();
+    let mut config = shuffle_config(&baseline_dir, 3);
+    config["game"]["parallel_games"] = json!(3);
+    let (ok, baseline, stderr) = run_case(&baseline_dir, &config, &[]);
+    assert!(ok, "baseline failed: {stderr}");
+    let baseline_starts = of_type(&baseline, "game_start");
+    let baseline_ends = of_type(&baseline, "game_end");
+    assert_eq!(baseline_starts.len(), 3);
+    assert_eq!(baseline_ends.len(), 3);
+
+    let mut partial_games = Vec::new();
+    for game in 1..=3u64 {
+        let moves: Vec<&Value> = baseline
+            .iter()
+            .filter(|event| event["type"] == "move_played" && event["game"] == game)
+            .collect();
+        assert!(moves.len() >= 3, "第 {game} 盘基准至少应走出 3 步");
+        let start = baseline_starts
+            .iter()
+            .find(|event| event["game"] == game)
+            .unwrap();
+        let resume_moves: Vec<ResumeMove> = moves
+            .iter()
+            .take(2)
+            .map(|event| ResumeMove {
+                ply: event["ply"].as_u64().unwrap() as u32,
+                side: serde_json::from_value(event["side"].clone()).unwrap(),
+                uci: event["uci"].as_str().unwrap().to_string(),
+                notation: event["notation"].as_str().unwrap().to_string(),
+                check: event["check"].as_bool().unwrap(),
+            })
+            .collect();
+        partial_games.push(PartialGameResume {
+            game: game as u32,
+            initial_fen: start["initial_fen"].as_str().unwrap().to_string(),
+            moves: resume_moves,
+            clocks_ms: [15_000, 16_000],
+            evaluations: Vec::new(),
+        });
+    }
+    let resume = ResumeState {
+        finished_games: 0,
+        partial_games,
+        ..Default::default()
+    };
+    resume.validate(3).unwrap();
+
+    let resumed_dir = dir.join("resumed");
+    fs::create_dir_all(&resumed_dir).unwrap();
+    let mut config2 = shuffle_config(&resumed_dir, 3);
+    config2["game"]["parallel_games"] = json!(3);
+    let resume_file = dir.join("partial-resume.json");
+    fs::write(&resume_file, serde_json::to_string_pretty(&resume).unwrap()).unwrap();
+    let (ok, events, stderr) = run_case(
+        &resumed_dir,
+        &config2,
+        &["--resume", resume_file.to_str().unwrap()],
+    );
+    assert!(ok, "partial resume failed: {stderr}");
+    let starts = of_type(&events, "game_start");
+    assert_eq!(starts.len(), 3);
+    for start in &starts {
+        let game = start["game"].as_u64().unwrap();
+        assert_eq!(
+            start["resume_moves"].as_array().unwrap().len(),
+            2,
+            "第 {game} 盘应带着已保存的两步续下"
+        );
+        let original = baseline_starts
+            .iter()
+            .find(|event| event["game"] == game)
+            .unwrap();
+        assert_eq!(start["initial_fen"], original["initial_fen"]);
+    }
+    for game in 1..=3u64 {
+        let resumed_move = events
+            .iter()
+            .find(|event| {
+                event["type"] == "move_played" && event["game"] == game && event["ply"] == 3
+            })
+            .unwrap();
+        assert_eq!(
+            resumed_move["ply"], 3,
+            "续赛第 {game} 盘应从第 3 步接着下，而不是从头重下"
+        );
+        assert!(
+            !events.iter().any(|event| {
+                event["type"] == "move_played"
+                    && event["game"] == game
+                    && (event["ply"] == 1 || event["ply"] == 2)
+            }),
+            "续赛第 {game} 盘不应重放已保存的前两步"
+        );
+        let first_turn = events
+            .iter()
+            .find(|event| event["type"] == "turn_start" && event["game"] == game)
+            .unwrap();
+        let side: Color = serde_json::from_value(first_turn["side"].clone()).unwrap();
+        let expected = if side == Color::Red { 15_000 } else { 16_000 };
+        assert_eq!(
+            first_turn["remaining_ms"], expected,
+            "续赛第 {game} 盘应恢复保存的剩余时间"
+        );
+    }
+    let end = of_type(&events, "match_end")[0];
+    assert_eq!(end["finished_games"], 3);
+    assert_eq!(end["aborted"], false);
 }

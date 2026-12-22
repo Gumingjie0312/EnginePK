@@ -7,7 +7,7 @@
 **跨平台中国象棋 UCI 引擎对战器：原生窗口 + 独立 CLI。**  
 英文名 **EnginePK**，中文名 **机斗**；Rust 原生窗口（Windows / Linux / macOS），不内置任何引擎。
 
-> 当前版本 **1.2.0** · 更新记录见 [CHANGELOG.md](CHANGELOG.md) · 全功能测试报告见 [docs/TEST_REPORT.md](docs/TEST_REPORT.md)。
+> 当前版本 **1.3.0** · 更新记录见 [CHANGELOG.md](CHANGELOG.md) · 全功能测试报告见 [docs/TEST_REPORT.md](docs/TEST_REPORT.md)。
 
 ![EnginePK 主界面：单行设置栏、空引擎列表、象棋编号棋盘](docs/screenshots/gui-main.png)
 
@@ -36,16 +36,16 @@
 - **多盘同时进行**：`game.parallel_games`（1～8，默认 1）或 CLI `--parallel-games N`，也可在“对战”菜单或“引擎联赛”模块设置。每批同时启动 N 盘，每盘拥有独立的引擎进程、局面、着法、计时、日志与序列号；批次内完成后按赛程顺序提交 Progress/积分/统计，不会按完成先后错号。主棋盘上方显示并行总览（每盘一盘、最后一步、状态、当前查看），点击“查看”即切换焦点；聚焦/后台事件严格分离。适用于两引擎对战和多引擎联赛；SPRT 在整批提交后判定。
 - **开局库与随机开局**：支持每行 FEN（可带 `#` 名称）或 `moves h2e2 h9g7 ...` 的文本开局库；新增 **XQB**（标准 SQLite `book` 表，读取完整局面键解码成合法 FEN）与 **OBK**（兵河五四 `bhobk` 表，用兼容的 Zobrist 表从起始局面遍历出局面，支持未加密的标准库）导入，文件选择器加入 `.xqb/.obk` 过滤。随机走 N 个合法半回合的随机开局；顺序模式按盘号确定性抽取，同种子可复现、续赛一致。**并行批次内统一开局**：同一批所有对局共用批首盘号对应的开局库条目或同一随机种子生成的开局（同一 FEN、同一随机走法），批首以外的盘标签会标注“本批统一”，跨批按下一批首盘号重新抽取。相对开局库路径先按配置目录解析再写入 GUI 运行快照；“对战”菜单中开局方式为**关闭（初始局面）/ 开局库 / 随机开局三个分段按钮**，参数随模式即时显示，选择后立即写入配置。CLI：`--opening-mode`、`--opening-book`、`--random-plies`、`--opening-seed`；示例见 `samples/sample_openings.txt`。
 - **UCCI 协议支持**：探测（`enginepk probe --protocol ucci`）与对战同时支持 UCI 和 UCCI；UCCI 使用 `ucci/ucciok` 握手与 `go time/opptime/increment`，解析无 `cp` 关键字的整数评分，并关闭后台思考。添加引擎窗口可直接选择协议。
-- **双视角局势图与复盘**：记录每步前台首选着的评估并写入 JSON 棋谱的 `evaluations`；统计面板与棋谱预览窗口在同一张图上画出红方视角（红线上扬=红优）与黑方视角（蓝线上扬=黑优）两条镜像折线，悬停显示双方评分与最佳着法，并可一键跳到最大转折点。**当前盘局势图跟随局面走子、复盘图跟随回放步**：横轴按已经走过的步数显示，图上画琥珀色竖针标记当前步，当前点用红/蓝圆环标出，右上角显示当前分数（红方视角 / 黑方视角）；引擎尚未给出新分时显示最近一步评分。**点击局势图任意位置/竖针**：复盘窗口中直接跳到该步局面；统计模块的当前盘局势图会打开“当前对局”只读预览并定位到该步（不修改主棋盘、不打断对局）。图表可点击时显示手形光标。
-- **引擎日志与崩溃诊断**：每盘每个引擎的原始通信日志写到 `records/logs/`；超时、引擎异常退出或非法着判负时，在 `records/logs/crashes/` 写入包含原因、退出状态与最近输出的诊断报告；“引擎日志与诊断”模块可列出并直接打开日志、崩溃报告或目录。日志记录可在“对战”菜单或“引擎日志与诊断”模块的“记录引擎日志”开关关闭（默认开启；对局中不可切换），CLI 用 `--no-engine-logs` 关闭；关闭后新对局不会写入任何引擎日志，也不会生成崩溃诊断文件。
+- **双视角局势图与复盘**：记录每步前台首选着的评估并写入 JSON 棋谱的 `evaluations`；统计面板与棋谱预览窗口在同一张图上画出红方视角（红线上扬=红优）与黑方视角（蓝线上扬=黑优）两条镜像曲线，悬停显示双方评分与最佳着法，并可一键跳到最大转折点。**平滑且不过冲到 0**：曲线用 PCHIP 单调三次 Hermite 插值、严格经过每个真实节点，在正值节点之间不会下探到 0；节点本身仍以红/蓝圆点标出。**当前盘局势图跟随局面走子、复盘图跟随回放步**：横轴按已经走过的步数显示，图上画琥珀色竖针标记当前步，当前点用红/蓝圆环标出，右上角显示当前分数（红方视角 / 黑方视角）；引擎尚未给出新分时显示最近一步评分。**点击局势图任意位置/竖针**：复盘窗口中直接跳到该步局面；统计模块的当前盘局势图会打开“当前对局”只读预览并定位到该步（不修改主棋盘、不打断对局）。图表可点击时显示手形光标。
+- **引擎日志与崩溃诊断**：每盘每个引擎的原始通信日志写到 `records/logs/`；超时、引擎异常退出或非法着判负时，在 `records/logs/crashes/` 写入包含原因、退出状态与最近输出的诊断报告；“引擎日志与诊断”模块可列出并直接打开日志、崩溃报告或目录。该模块固定排在所有模块最下面，并可收起/展开；其他会不断增多的区块（引擎列表、思考过程、积分榜、着法记录、已完成对局、并行总览、导入列表、历史棋谱、云库结果、联赛积分榜与赛程）也有统一的纯箭头开关（`>` 展开 / `v` 收起，悬停提示说明）。左侧着法记录字号更大、滚动区 150→360px，可看到更多着法。并行总览中 `● 进行中`（琥珀边框，排前）与 `✓ 已完成`（灰底、显示结果）用徽标/颜色/底色区分，并汇总两类数量。日志记录可在“对战”菜单或“引擎日志与诊断”模块的“记录引擎日志”开关关闭（默认开启；对局中不可切换），CLI 用 `--no-engine-logs` 关闭；关闭后新对局不会写入任何引擎日志，也不会生成崩溃诊断文件。
 - **七套简化棋规**：中规、亚规、**天天象棋规则**、世规、程序竞赛规、只禁长将、不判循环。
 - **棋谱归档**：每盘可同时导出 PGN / TXT / JSON；红胜、黑胜、和棋分别写入用户指定的三个文件夹（和棋默认保存，可关闭）。
-- **续下上次对局与停止确认**：对局进度实时保存到 `config.json` 同目录的 `match_session.json`。关闭软件再打开会恢复上次的对局记录、着法、棋盘与比分；未下完的任务会在主区域顶部提示，点“继续上次对局”即可沿用原任务的引擎、棋规、局时与棋谱目录，从下一盘接着下完剩余盘次。点击“停止”会先弹出**确认框**（继续对战 / 停止并保存进度）；确认后先把已完成成绩、棋谱、当前盘局面/着法写入任务存档，再通知 CLI 停止。尚未结束的当前盘不作为完整棋谱归档，续赛从该盘起始局面重开。
+- **续下上次对局与停止确认**：对局进度实时保存到 `config.json` 同目录的 `match_session.json`。关闭软件再打开会恢复上次的对局记录、着法、棋盘与比分；未下完的任务会在主区域顶部提示，点“继续上次对局”沿用原任务配置并从各自未完成盘面续下。点击“停止”弹出**确认框**：`继续对战` / `停止并保存进度` / `停止对战并不保存记录`。确认后立即向所有正在思考的引擎发送 stop（并行批次中每盘都停）。**停止并保存进度**会把已完成成绩与当前正在进行的各盘棋谱（初始局面、已走着法、剩余时间、评估）写入任务存档；下次续赛直接从当前盘面、剩余时间和评估接着下（并行的多盘也分别恢复），不再从头重下；完成后照常导出包含全部着法的完整棋谱。**停止对战并不保存记录**丢弃当前任务存档与未完成棋谱（删除 `match_session.json`），已归档的完整棋谱文件仍保留。未完成棋谱本身不归档为完整棋谱。
 - **历史棋谱可打开预览**：“对局记录”里每盘都有“查看”按钮；左侧“历史棋谱”直接列出红胜 / 黑胜 / 和棋目录中的 PGN / JSON / TXT 文件。预览窗口显示红黑方、结果、终止原因与中文着法，可单步 / 自动回放、点击着法跳转，还能把当前局面载入棋盘。TXT 棋谱的中文纵线着法也会被解析出来回放。
 - **引擎显示名称可自定义**：添加引擎时填写的显示名称在探测完成后不会被引擎自报名称覆盖；引擎卡片上点“改名”可随时修改并保存到 `config.json`。
 - **原生化视觉与布局**：石墨/夜蓝/暖褐/浅色四套低饱和中性主题、舒适/紧凑两密度；顶栏是扁平选项卡（选中项底部细线），统一 3～8px 小圆角、细描边与紧凑间距。左侧引擎卡片更紧凑（文件名并入元信息行、内边距与间距缩小，参数在选中时展开）；红黑方思考模块各有独立 NPS 框与预测迷你棋盘悬停。着法记录与复盘窗口的着法列表悬停可查看该步之后的局面。对战设置重排为**赛制 → 开局方式 → 时间控制 → 对局选项 → 棋规说明**五个带标题分组卡片；点击顶部设置选项卡后不再弹出会被截断的浮层，而是在顶栏以下显示**占满主区域的设置页面**（随窗口高度滚动，底部选项完整可见）。所有模块仍可独立开关并移动。
 - **多语言界面**：在“系统”菜单切换 **简体中文 / English / 日本語 / 한국어 / Tiếng Việt / ไทย / Русский**；核心界面词条已本地化，未覆盖的长说明在非中英语下回退英文。语言设置保存为 `ui.language`，切换即时生效并持久化；字体会自动加载系统中相应的 CJK/韩文/泰文/西里尔回退字体。
-- **版本显示与检查更新**：顶栏 EnginePK 标志旁显示当前版本号（当前为 `v1.2.0`）；“系统”菜单底部“关于与更新”显示当前版本与 [GitHub 仓库](https://github.com/Gumingjie0312/EnginePK) 链接。点“检查更新”会在后台请求 GitHub Releases（`api.github.com/repos/Gumingjie0312/EnginePK/releases/latest`），与当前版本按版本号比较：有新版时显示新版本号、发布时间、更新说明摘要，以及“下载新版本 / 打开发布页面 / 复制下载链接”；已是最新或网络出错都有明确提示。只查询，不会自动下载或安装。CLI 同名子命令：`enginepk check-update [--json]`。
+- **版本显示与检查更新**：顶栏 EnginePK 标志旁显示当前版本号（当前为 `v1.3.0`）；“系统”菜单底部“关于与更新”显示当前版本与 [GitHub 仓库](https://github.com/Gumingjie0312/EnginePK) 链接。点“检查更新”会在后台请求 GitHub Releases（`api.github.com/repos/Gumingjie0312/EnginePK/releases/latest`），与当前版本按版本号比较：有新版时显示新版本号、发布时间、更新说明摘要，以及“下载新版本 / 打开发布页面 / 复制下载链接”；已是最新或网络出错都有明确提示。只查询，不会自动下载或安装。CLI 同名子命令：`enginepk check-update [--json]`。
 - **新图标**：极简设计——圆角玉色底 + 一枚象牙色棋子圆环 + 一个金点，没有文字或多余装饰。程序不再临时手绘近似矢量图：构建时把 [`assets/icon.png`](assets/icon.png) 原图直接嵌入，窗口/任务栏图标、顶栏标志和“系统 → 关于与更新”都解码自这同一份 256×256 PNG；同时将其多尺寸版本 [`assets/icon.ico`](assets/icon.ico) 作为 Windows 可执行文件资源嵌入（资源管理器、快捷方式与任务栏显示品牌图标）。
 - **交互棋盘**：实况同步；空闲时合法点击走子、撤销、重置、自由摆棋/擦除；可把当前合法局面设为对战起始局面。
 - **导入与云库**：单个/多个/拖放导入 PGN（可多局）、JSON、FEN、TXT，加载初始/终局到棋盘；访问中国象棋云库，按红方视角分数差阈值筛选不平衡局面。
@@ -55,7 +55,7 @@
 
 ## 快速开始（Windows x64）
 
-1. 从 [GitHub Releases v1.2.0](https://github.com/Gumingjie0312/EnginePK/releases/tag/v1.2.0) 下载对应安装包：Windows x64 `enginepk-1.2.0-windows-x64.zip`；Linux x64 可选 `.deb`（`enginepk_1.2.0_amd64.deb`）、`.rpm` 或 `.tar.gz`；macOS 可选 `.dmg` 或 `.tar.gz`。也可使用本地构建的 [`dist/`](dist/)。
+1. 从 [GitHub Releases v1.3.0](https://github.com/Gumingjie0312/EnginePK/releases/tag/v1.3.0) 下载对应安装包：Windows x64 `enginepk-1.3.0-windows-x64.zip`；Linux x64 可选 `.deb`（`enginepk_1.3.0_amd64.deb`）、`.rpm` 或 `.tar.gz`；macOS 可选 `.dmg` 或 `.tar.gz`。也可使用本地构建的 [`dist/`](dist/)。
 2. 双击 `enginepk-gui.exe`。首次启动引擎列表为空；`enginepk-gui.exe` 与 `enginepk.exe` 请保持同目录。
 3. 点左侧“引擎管理与参数”面板中的“＋ 添加引擎”，选择你自备的中国象棋 **UCI** 引擎可执行文件并点“添加并探测”。至少添加/勾选 **2 个参赛档案** 后“开始对战”才启用；点亮某个引擎卡片后，线程数、Hash、后台思考和自带选项就在**这张卡片内部**直接展开。
 4. 顶部是**单行设置栏**：左起 `EnginePK` 与“引擎 / 对战 / 棋谱 / 棋盘 / 主题 / 模块 / 系统”菜单；右侧显示 **对局 已完成/总数**、**状态** 和 开始/暂停/继续/停止。设置面板不遮暗背景，可直接点其他菜单切换；面板内选项点击即时生效。
@@ -174,19 +174,19 @@ cargo fmt --all -- --check
 cargo build --release --bins
 ```
 
-- 自动化测试：**96 项通过、2 项忽略**（联网的云库测试与 GitHub Releases 检查）。包含 7 棋规、规则选项自动匹配、每局交换开关、配置默认/校验、三类棋谱、导入解析、云库换算、后台思考/暂停/异常判负、思考箭头校验、内嵌 PNG 图标解码、续赛、任务存档、TXT 中文着法回放、棋谱预览与历史棋谱扫描、版本解析/比较与检查更新；1.1.0 新增统计、开局库与随机开局、UCCI、评估曲线、日志诊断及日志开关；1.2.0 另增联赛轮转/场次校验、GUI 运行快照开局回归、并行批次提交顺序、XQB/OBK 导入与并行批次统一开局测试。
+- 自动化测试：**100 项通过、2 项忽略**（联网的云库测试与 GitHub Releases 检查）。包含 7 棋规、规则选项自动匹配、每局交换开关、配置默认/校验、三类棋谱、导入解析、云库换算、后台思考/暂停/异常判负、思考箭头校验、内嵌 PNG 图标解码、续赛、任务存档、TXT 中文着法回放、棋谱预览与历史棋谱扫描、版本解析/比较与检查更新；1.1.0 新增统计、开局库与随机开局、UCCI、评估曲线、日志诊断及日志开关；1.2.0 另增联赛轮转/场次校验、GUI 运行快照开局回归、并行批次提交顺序、XQB/OBK 导入与并行批次统一开局、局势图 PCHIP 平滑测试、停止后从当前盘面续下多盘未完成棋谱的测试。
 - Windows 发布版已实际运行验证：默认空引擎界面、单行设置栏、七规下拉与选择、添加包外引擎并自动选 `ChineseRule`/切到天天象棋自动选 `SkyRule`、无变暗可点击设置面板（含后台思考/主题/系统睡眠开关）、棋盘编号/河界、真实皮卡鱼一步杀（`--rule tian-tian`）与整盘（后台思考命中、超时判负、三格式归档）等。
 - Windows 为主机全量测试/窗口实跑；Linux `x86_64-unknown-linux-gnu`、macOS `x86_64-apple-darwin` 通过 `cargo check --bins`（未在目标系统启动窗口）。CI 配置：[`.github/workflows/ci.yml`](.github/workflows/ci.yml)。
 - Linux 构建需 `build-essential pkg-config libgl1-mesa-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libwayland-dev libfontconfig1-dev fonts-noto-cjk`（Ubuntu/Debian 示例）。macOS 用 Xcode Command Line Tools；Apple Silicon 请用 `aarch64-apple-darwin` 重建。
 
 ## GitHub Releases 自动发布
 
-`.github/workflows/release.yml` 在推送 `v*` 标签或手动 `workflow_dispatch` 时运行（版本号自动从 `Cargo.toml` 读取，手动可填 `v1.2.0`）：
+`.github/workflows/release.yml` 在推送 `v*` 标签或手动 `workflow_dispatch` 时运行（版本号自动从 `Cargo.toml` 读取，手动可填 `v1.3.0`）：
 
 1. `release.yml` 并行编译 Windows x64、Windows ARM64、Linux x64、Linux ARM64 四个目标：Windows 为 `.zip`，Linux 同时提供 `.tar.gz`，并额外构建 `.deb`（`dpkg-deb`）与 `.rpm`（`rpmbuild`）。每个包都含双可执行文件、中英文 README、默认配置、图标、文档和示例；`scripts/package-linux.sh` 可复现打包。
 2. Windows x64 与 Linux x64 先跑完整 `cargo test --locked --all-targets`；ARM64 目标原生或交叉编译。
-3. 构建完成后由 `softprops/action-gh-release` 自动创建 GitHub Release 并上传归档、`.deb` / `.rpm` 安装包与 `SHA256SUMS-<version>.txt` 校验文件。当前版本标签 **`v1.2.0`**（Cargo SemVer：`1.2.0`）；此前版本为 `v1.1.0`、`v1.0.0`、`v0.3.0`、`v0.2.0` 与首个公开测试版 `v0.1beta`（`0.1.0-beta`）。
-4. macOS Apple Silicon / Intel 由单独的 `Release macOS`（`workflow_dispatch`）工作流构建并把 `.tar.gz`、`.dmg`、`SHA256SUMS-macos-<version>.txt` 追加到已有 Release。这样 GitHub macOS runner 排队时不会阻塞 Windows / Linux 发布；runner 可用时在 Actions → Release macOS → Run workflow 填入标签（如 `v1.2.0`）即可补传。主 Release 仍可在 Actions → Release → Run workflow 或推送标签触发。Release 页：<https://github.com/Gumingjie0312/EnginePK/releases>。
+3. 构建完成后由 `softprops/action-gh-release` 自动创建 GitHub Release 并上传归档、`.deb` / `.rpm` 安装包与 `SHA256SUMS-<version>.txt` 校验文件。当前版本标签 **`v1.3.0`**（Cargo SemVer：`1.3.0`）；此前版本为 `v1.2.0`、`v1.1.0`、`v1.0.0`、`v0.3.0`、`v0.2.0` 与首个公开测试版 `v0.1beta`（`0.1.0-beta`）。
+4. macOS Apple Silicon / Intel 由单独的 `Release macOS`（`workflow_dispatch`）工作流构建并把 `.tar.gz`、`.dmg`、`SHA256SUMS-macos-<version>.txt` 追加到已有 Release。这样 GitHub macOS runner 排队时不会阻塞 Windows / Linux 发布；runner 可用时在 Actions → Release macOS → Run workflow 填入标签（如 `v1.3.0`）即可补传。主 Release 仍可在 Actions → Release → Run workflow 或推送标签触发。Release 页：<https://github.com/Gumingjie0312/EnginePK/releases>。
 
 ## 边界与许可
 

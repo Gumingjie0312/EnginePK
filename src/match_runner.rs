@@ -9,8 +9,8 @@ use crate::engine::{
 };
 use crate::engine_log::EngineLog;
 use crate::events::{
-    EvaluationPoint, GameResult, MatchEvent, MatchState, ScheduledSummary, ScoreRow, SearchInfo,
-    TimeControlBrief,
+    EvaluationPoint, GameResult, MatchEvent, MatchState, ResumeMove, ScheduledSummary, ScoreRow,
+    SearchInfo, TimeControlBrief,
 };
 use crate::schedule::ScheduledGame;
 use crate::stats::{self, GameRecord, MatchStats};
@@ -164,6 +164,23 @@ pub struct ResumeState {
     /// 已完成盘次的逐盘结果，用于续赛后的逐对统计与 SPRT。
     #[serde(default)]
     pub results: Vec<GameRecord>,
+    /// 停止/异常退出时尚未完成的棋谱检查点（可能有多盘并行）；续赛从各自
+    /// 当前盘面、剩余时间与已保存评估继续，不再从头重下。
+    #[serde(default)]
+    pub partial_games: Vec<PartialGameResume>,
+}
+
+/// 一盘未完成棋谱的续下检查点。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PartialGameResume {
+    pub game: u32,
+    /// 这一盘原始起始局面（开局库/随机开局后的 FEN）。
+    pub initial_fen: String,
+    pub moves: Vec<ResumeMove>,
+    pub clocks_ms: [u64; 2],
+    #[serde(default)]
+    pub evaluations: Vec<EvaluationPoint>,
 }
 
 impl ResumeState {
@@ -186,6 +203,21 @@ impl ResumeState {
                 "续赛状态不一致：红胜 {} + 黑胜 {} 不等于分胜负 {} 盘",
                 self.red_wins, self.black_wins, self.decided
             ));
+        }
+        let mut partial_numbers = std::collections::HashSet::new();
+        for partial in &self.partial_games {
+            if partial.game <= self.finished_games || partial.game > total_games {
+                return Err(format!(
+                    "续赛状态含无效的未完成盘号 {}（已完成 {} 盘，总盘数 {}）",
+                    partial.game, self.finished_games, total_games
+                ));
+            }
+            if !partial_numbers.insert(partial.game) {
+                return Err(format!("续赛状态含重复的未完成盘号 {}", partial.game));
+            }
+            if partial.initial_fen.trim().is_empty() {
+                return Err(format!("续赛状态的第 {} 盘缺少起始局面", partial.game));
+            }
         }
         Ok(())
     }
@@ -394,6 +426,10 @@ struct GameSession<'a, V: Variant> {
     move_texts: Vec<String>,
     search_modes: [SearchMode; 2],
     pending_ponder_prediction: [Option<String>; 2],
+    /// 引擎在 `go ponder` 后可能立即返回 bestmove（如局面已有必杀/已判负），
+    /// 此时它仍在 Ponder 模式、行棋方还是对手。必须暂存，等轮到自己时再判断
+    /// 预测是否命中或预测错误直接丢弃，不能当作“非行棋方 bestmove”忽略。
+    early_ponder_best: [Option<BestMove>; 2],
     pause_requested: bool,
     paused: bool,
     stop_announced: bool,
@@ -444,9 +480,40 @@ impl<'a, V: Variant> GameSession<'a, V> {
         initial_fen: String,
         serials: [u64; 2],
         status_finished_games: u32,
-    ) -> Self {
-        let clocks = [config.game.game_time_ms(), config.game.game_time_ms()];
-        Self {
+        resume: Option<&PartialGameResume>,
+    ) -> Result<Self, String> {
+        let mut positions = vec![initial_position.clone()];
+        let mut moves = Vec::new();
+        let mut move_texts = Vec::new();
+        let mut clocks = [config.game.game_time_ms(), config.game.game_time_ms()];
+        let mut evaluations = BTreeMap::new();
+        if let Some(resume) = resume {
+            let mut current = initial_position.clone();
+            for prior in &resume.moves {
+                let mv = variant.parse_move(&current, &prior.uci).map_err(|error| {
+                    format!(
+                        "续下第 {} 盘的第 {} 步 '{}' 无法解析：{error}",
+                        game.number, prior.ply, prior.uci
+                    )
+                })?;
+                let normalized = variant.move_text(&current, &mv);
+                let applied = variant.apply_move(&current, &mv).map_err(|error| {
+                    format!(
+                        "续下第 {} 盘的第 {} 步 '{}' 无法应用：{error}",
+                        game.number, prior.ply, prior.uci
+                    )
+                })?;
+                current = applied.position;
+                positions.push(current.clone());
+                moves.push(mv);
+                move_texts.push(normalized);
+            }
+            clocks = resume.clocks_ms;
+            for point in &resume.evaluations {
+                evaluations.insert(point.ply, point.clone());
+            }
+        }
+        Ok(Self {
             variant,
             config,
             game,
@@ -457,21 +524,22 @@ impl<'a, V: Variant> GameSession<'a, V> {
             profiles,
             serials,
             clocks,
-            positions: vec![initial_position.clone()],
+            positions,
             initial_position,
             initial_fen,
-            moves: Vec::new(),
-            move_texts: Vec::new(),
+            moves,
+            move_texts,
             search_modes: [SearchMode::Idle, SearchMode::Idle],
             pending_ponder_prediction: [None, None],
+            early_ponder_best: [None, None],
             pause_requested: false,
             paused: false,
             stop_announced: false,
-            evaluations: BTreeMap::new(),
+            evaluations,
             diagnostics: Vec::new(),
             diagnostic_sent: [false; 2],
             status_finished_games,
-        }
+        })
     }
 
     fn emit(&self, event: MatchEvent) {
@@ -510,8 +578,22 @@ impl<'a, V: Variant> GameSession<'a, V> {
         }
     }
 
+    /// 立刻给所有仍在思考（前台或后台）的引擎发 stop；不等当前盘走完或
+    /// 等到 shutdown 的 quit。停止后清空 search 状态，避免继续产生 bestmove。
+    fn stop_all_engine_search(&mut self) {
+        for side in [Color::Red, Color::Black] {
+            if self.search_modes[side.index()] != SearchMode::Idle {
+                let _ = self.send_line(side, "stop");
+                self.search_modes[side.index()] = SearchMode::Idle;
+                self.pending_ponder_prediction[side.index()] = None;
+                self.early_ponder_best[side.index()] = None;
+            }
+        }
+    }
+
     fn abort_outcome(&mut self) -> GameOutcome {
         self.notify_stop();
+        self.stop_all_engine_search();
         GameOutcome::aborted()
     }
 
@@ -615,12 +697,16 @@ impl<'a, V: Variant> GameSession<'a, V> {
         // bestmove；恢复后行棋方会从当前局面重新正常搜索。
         for side in [Color::Red, Color::Black] {
             if self.search_modes[side.index()] == SearchMode::Ponder {
-                if self.send_line(side, "stop").is_err() {
-                    return Err(WaitError::Closed(side));
-                }
-                match self.wait_stale_bestmove(side) {
-                    Ok(()) => {}
-                    Err(error) => return Err(error),
+                // 引擎可能已经提前返回（Ponder 模式下的终局/必杀局面）的
+                // bestmove；若已暂存则无需再发 stop，也不会再收到第二条。
+                if self.early_ponder_best[side.index()].take().is_none() {
+                    if self.send_line(side, "stop").is_err() {
+                        return Err(WaitError::Closed(side));
+                    }
+                    match self.wait_stale_bestmove(side) {
+                        Ok(()) => {}
+                        Err(error) => return Err(error),
+                    }
                 }
                 self.search_modes[side.index()] = SearchMode::Idle;
                 self.pending_ponder_prediction[side.index()] = None;
@@ -970,6 +1056,9 @@ impl<'a, V: Variant> GameSession<'a, V> {
     fn shutdown_engines(&mut self) {
         for slot in &mut self.engines {
             if let Some(slot) = slot.as_mut() {
+                // 即使引擎在初始化/等待阶段，也先显式 stop 再 quit；有些引擎
+                // 在搜索中收到 quit 不会立刻结束思考。错误（进程已退出）忽略。
+                let _ = slot.proc.send("stop");
                 slot.proc.shutdown();
             }
         }
@@ -1014,6 +1103,7 @@ impl<'a, V: Variant> GameSession<'a, V> {
         let _ = serial;
         let position = self.engine_position_command(extra);
         let go = self.go_command(side, ponder);
+        self.early_ponder_best[side.index()] = None;
         self.search_modes[side.index()] = if ponder {
             SearchMode::Ponder
         } else {
@@ -1179,15 +1269,32 @@ impl<'a, V: Variant> GameSession<'a, V> {
             let slice = remaining.min(Duration::from_millis(15));
             match self.bus.next_any(slice) {
                 Ok(packet) => {
-                    if packet.kind_is_bestmove() && packet.side != active_side {
-                        // 非行棋方不应在此时完成搜索。只有当前方的是有效着。
-                        self.log(
-                            "debug",
-                            format!(
-                                "忽略 {} 在非行棋时返回的 bestmove",
-                                self.profile_name(packet.side)
-                            ),
-                        );
+                    if packet.side != active_side && packet.kind_is_bestmove() {
+                        let idx = packet.side.index();
+                        let current_serial = packet.serial == self.serials[idx];
+                        if let PacketKind::BestMove(best) = packet.kind {
+                            if current_serial && self.search_modes[idx] == SearchMode::Ponder {
+                                // Pikafish 2026 等新引擎在 `go ponder` 后的必杀/
+                                // 已判负局面可能立刻返回 bestmove；若直接忽略，
+                                // 之后预测不中发 stop 时会永远等不到第二条 bestmove。
+                                self.early_ponder_best[idx] = Some(best);
+                                self.log(
+                                    "debug",
+                                    format!(
+                                        "暂存 {} 在后台思考中提前返回的 bestmove",
+                                        self.profile_name(packet.side)
+                                    ),
+                                );
+                            } else {
+                                self.log(
+                                    "debug",
+                                    format!(
+                                        "忽略 {} 在非行棋时返回的过期 bestmove",
+                                        self.profile_name(packet.side)
+                                    ),
+                                );
+                            }
+                        }
                         continue;
                     }
                     if let Some(result) = self.handle_packet_in_active(packet) {
@@ -1575,33 +1682,54 @@ impl<'a, V: Variant> GameSession<'a, V> {
             let serial = self.serial_for(side);
             let last_move_text = self.move_texts.last().cloned();
             let mut by_ponderhit = false;
+            let mut early_best: Option<BestMove> = None;
             let mut turn_start = Instant::now();
 
             if self.search_modes[idx] == SearchMode::Ponder {
                 let prediction = self.pending_ponder_prediction[idx].take();
+                let early = self.early_ponder_best[idx].take();
                 if prediction.as_deref() == last_move_text.as_deref() {
-                    let time_before_send = Instant::now();
-                    if let Err(error) = self.send_line(side, "ponderhit") {
-                        return self.finish_forfeit(
-                            side,
-                            EndReason::EngineError,
-                            format!("发送 ponderhit 失败：{error}"),
+                    if let Some(best) = early {
+                        // 引擎在后台思考时已提前算出 bestmove 并变为空闲，
+                        // 不能再发 ponderhit（它没有搜索可继续）；预测命中
+                        // 就直接采用该结果，轮到己方时几乎不耗时钟。
+                        self.search_modes[idx] = SearchMode::Active;
+                        early_best = Some(best);
+                        self.log(
+                            "debug",
+                            format!(
+                                "采用 {} 在 pondering 中提前返回的 bestmove",
+                                self.profile_name(side)
+                            ),
                         );
+                    } else {
+                        let time_before_send = Instant::now();
+                        if let Err(error) = self.send_line(side, "ponderhit") {
+                            return self.finish_forfeit(
+                                side,
+                                EndReason::EngineError,
+                                format!("发送 ponderhit 失败：{error}"),
+                            );
+                        }
+                        self.search_modes[idx] = SearchMode::Active;
+                        by_ponderhit = true;
+                        turn_start = time_before_send;
                     }
-                    self.search_modes[idx] = SearchMode::Active;
-                    by_ponderhit = true;
-                    turn_start = time_before_send;
                 } else {
-                    if let Err(error) = self.send_line(side, "stop") {
-                        return self.finish_forfeit(
-                            side,
-                            EndReason::EngineError,
-                            format!("停止错误预测的后台思考失败：{error}"),
-                        );
-                    }
-                    match self.wait_stale_bestmove(side) {
-                        Ok(()) => {}
-                        Err(error) => return self.game_outcome_from_wait_error(side, error),
+                    // 预测错误：如果引擎已经提前返回并空闲，就没有旧搜索
+                    // 需要停止，也没有第二条 bestmove 可等。
+                    if early.is_none() {
+                        if let Err(error) = self.send_line(side, "stop") {
+                            return self.finish_forfeit(
+                                side,
+                                EndReason::EngineError,
+                                format!("停止错误预测的后台思考失败：{error}"),
+                            );
+                        }
+                        match self.wait_stale_bestmove(side) {
+                            Ok(()) => {}
+                            Err(error) => return self.game_outcome_from_wait_error(side, error),
+                        }
                     }
                     self.search_modes[idx] = SearchMode::Idle;
                     if let Err(error) = self.enter_pause_if_requested() {
@@ -1617,7 +1745,7 @@ impl<'a, V: Variant> GameSession<'a, V> {
                 }
             }
 
-            if !by_ponderhit {
+            if !by_ponderhit && early_best.is_none() {
                 turn_start = Instant::now();
                 if let Err(error) = self.start_search(side, serial, false, &[]) {
                     return self.finish_forfeit(
@@ -1652,7 +1780,12 @@ impl<'a, V: Variant> GameSession<'a, V> {
                 return self.finish_forfeit(side, EndReason::TimeForfeit, detail);
             }
 
-            match self.wait_active(side, turn_start, budget) {
+            let active_result = if let Some(best) = early_best {
+                ActiveResult::Best(best)
+            } else {
+                self.wait_active(side, turn_start, budget)
+            };
+            match active_result {
                 ActiveResult::Stopped => return self.abort_outcome(),
                 ActiveResult::EngineFailed {
                     side: failed,
@@ -1773,6 +1906,34 @@ impl EnginePacket {
     }
 }
 
+/// 校验续下快照中的既有着法都能从该盘原始起始局面合法重放。
+fn validate_partial_moves<V: Variant>(
+    variant: &V,
+    initial: &V::Position,
+    moves: &[ResumeMove],
+    game_number: u32,
+) -> Result<(), String> {
+    let mut current = initial.clone();
+    for prior in moves {
+        let mv = variant.parse_move(&current, &prior.uci).map_err(|error| {
+            format!(
+                "续下第 {} 盘的第 {} 步 '{}' 无法解析：{error}",
+                game_number, prior.ply, prior.uci
+            )
+        })?;
+        current = variant
+            .apply_move(&current, &mv)
+            .map_err(|error| {
+                format!(
+                    "续下第 {} 盘的第 {} 步 '{}' 无法应用：{error}",
+                    game_number, prior.ply, prior.uci
+                )
+            })?
+            .position;
+    }
+    Ok(())
+}
+
 fn play_one_game<V: Variant>(
     variant: &V,
     config: &ResolvedConfig,
@@ -1781,6 +1942,7 @@ fn play_one_game<V: Variant>(
     control_rx: &Receiver<Control>,
     initial_position: V::Position,
     initial_fen: String,
+    resume: Option<&PartialGameResume>,
     finished_before: u32,
 ) -> GameOutcome {
     let Some(red_profile) = config.engine(&game.red_id).cloned() else {
@@ -1800,7 +1962,7 @@ fn play_one_game<V: Variant>(
     let (packet_tx, packet_rx) = mpsc::channel();
     let base_serial = (game.number as u64 + 1) << 8;
     let serials = [base_serial | 1, base_serial | 2];
-    let mut session = GameSession::new(
+    let mut session = match GameSession::new(
         variant,
         config,
         game,
@@ -1812,7 +1974,17 @@ fn play_one_game<V: Variant>(
         initial_fen,
         serials,
         finished_before,
-    );
+        resume,
+    ) {
+        Ok(session) => session,
+        Err(error) => {
+            let _ = event_tx.send(MatchEvent::Error {
+                message: format!("无法恢复第 {} 盘的未完成棋谱：{error}", game.number),
+                fatal: true,
+            });
+            return GameOutcome::aborted();
+        }
+    };
     if let Err(failure) = session.initialize_engines(&packet_tx) {
         drop(packet_tx);
         let outcome = match failure {
@@ -1837,6 +2009,7 @@ struct PreparedGame<V: Variant> {
     game: ScheduledGame,
     position: V::Position,
     game_fen: String,
+    resume: Option<PartialGameResume>,
 }
 
 /// 执行一个批次：单盘时走原有顺序路径；多盘时每盘独立线程、独立引擎进程
@@ -1862,6 +2035,7 @@ fn play_game_batch<V: Variant>(
                     control_rx,
                     item.position.clone(),
                     item.game_fen.clone(),
+                    item.resume.as_ref(),
                     finished_before,
                 )
             })
@@ -1879,6 +2053,7 @@ fn play_game_batch<V: Variant>(
             let game = item.game.clone();
             let position = item.position.clone();
             let game_fen = item.game_fen.clone();
+            let resume = item.resume.clone();
             scope.spawn(move || {
                 let outcome = play_one_game(
                     variant,
@@ -1888,6 +2063,7 @@ fn play_game_batch<V: Variant>(
                     &worker_control_rx,
                     position,
                     game_fen,
+                    resume.as_ref(),
                     finished_before,
                 );
                 let _ = result_tx.send((index, outcome));
@@ -2150,6 +2326,16 @@ pub fn run_match_with_resume<V: Variant>(
         .iter()
         .filter(|game| game.number > skip_games)
         .collect();
+    let partial_by_game: HashMap<u32, PartialGameResume> = resume
+        .map(|state| {
+            state
+                .partial_games
+                .iter()
+                .cloned()
+                .map(|partial| (partial.game, partial))
+                .collect()
+        })
+        .unwrap_or_default();
     let mut cursor = 0usize;
     while cursor < pending_games.len() {
         let batch_end = (cursor + parallel_games).min(pending_games.len());
@@ -2171,42 +2357,82 @@ pub fn run_match_with_resume<V: Variant>(
         // 起始局面，随机开局使用同一随机种子生成完全相同的开局。
         let batch_seed_game = pending_games[cursor].number;
         for game in &pending_games[cursor..batch_end] {
-            let (game_fen, opening_label) = match crate::opening::prepare_opening_with_seed_game(
-                &config.game.opening,
-                &config.base_dir,
-                &base_fen,
-                game.number,
-                batch_seed_game,
-            ) {
-                Ok(value) => value,
-                Err(error) => {
+            let resume_partial = partial_by_game.get(&game.number).cloned();
+            let (game_fen, opening_label, game_position, resume) = if let Some(partial) =
+                resume_partial
+            {
+                // 续下：使用保存的原始起始局面和已有着法，从当前盘面、剩余
+                // 时间与评估继续；不再重新抽开局或从头重下。
+                let initial_fen = partial.initial_fen.trim().to_string();
+                let start_position = match variant.parse_fen(&initial_fen) {
+                    Ok(position) => position,
+                    Err(error) => {
+                        aborted = true;
+                        stop_reason = "opening";
+                        let _ = event_tx.send(MatchEvent::Error {
+                            message: format!(
+                                "无法恢复第 {} 盘未完成棋谱的起始局面：{error}",
+                                game.number
+                            ),
+                            fatal: true,
+                        });
+                        prepare_failed = true;
+                        break;
+                    }
+                };
+                if let Err(error) =
+                    validate_partial_moves(variant, &start_position, &partial.moves, game.number)
+                {
                     aborted = true;
                     stop_reason = "opening";
                     let _ = event_tx.send(MatchEvent::Error {
-                        message: format!("无法准备第 {} 盘开局：{error}", game.number),
+                        message: error,
                         fatal: true,
                     });
                     prepare_failed = true;
                     break;
                 }
-            };
-            let game_position = match variant.parse_fen(&game_fen) {
-                Ok(position) => position,
-                Err(error) => {
-                    aborted = true;
-                    stop_reason = "opening";
-                    let _ = event_tx.send(MatchEvent::Error {
-                        message: format!("第 {} 盘开局局面无效：{error}", game.number),
-                        fatal: true,
-                    });
-                    prepare_failed = true;
-                    break;
-                }
+                (initial_fen, None, start_position, Some(partial))
+            } else {
+                let (game_fen, opening_label) = match crate::opening::prepare_opening_with_seed_game(
+                    &config.game.opening,
+                    &config.base_dir,
+                    &base_fen,
+                    game.number,
+                    batch_seed_game,
+                ) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        aborted = true;
+                        stop_reason = "opening";
+                        let _ = event_tx.send(MatchEvent::Error {
+                            message: format!("无法准备第 {} 盘开局：{error}", game.number),
+                            fatal: true,
+                        });
+                        prepare_failed = true;
+                        break;
+                    }
+                };
+                let game_position = match variant.parse_fen(&game_fen) {
+                    Ok(position) => position,
+                    Err(error) => {
+                        aborted = true;
+                        stop_reason = "opening";
+                        let _ = event_tx.send(MatchEvent::Error {
+                            message: format!("第 {} 盘开局局面无效：{error}", game.number),
+                            fatal: true,
+                        });
+                        prepare_failed = true;
+                        break;
+                    }
+                };
+                (game_fen, opening_label, game_position, None)
             };
             prepared.push(PreparedGame {
                 game: (*game).clone(),
                 position: game_position,
                 game_fen,
+                resume,
             });
             opening_labels.push(opening_label);
         }
@@ -2226,6 +2452,17 @@ pub fn run_match_with_resume<V: Variant>(
                 initial_fen: item.game_fen.clone(),
                 opening: opening_label,
                 time_control,
+                resume_moves: item
+                    .resume
+                    .as_ref()
+                    .map(|resume| resume.moves.clone())
+                    .unwrap_or_default(),
+                resume_evaluations: item
+                    .resume
+                    .as_ref()
+                    .map(|resume| resume.evaluations.clone())
+                    .unwrap_or_default(),
+                resume_clocks_ms: item.resume.as_ref().map(|resume| resume.clocks_ms),
             });
         }
         let outcomes = play_game_batch(

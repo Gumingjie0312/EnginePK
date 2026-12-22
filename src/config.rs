@@ -436,9 +436,10 @@ pub fn default_module_prefs() -> Vec<ModulePref> {
         pref("thoughts", ModuleZone::Main),
         pref("league", ModuleZone::Main),
         pref("stats", ModuleZone::Main),
-        pref("diagnostics", ModuleZone::Left),
         pref("history", ModuleZone::Left),
         pref("records", ModuleZone::Left),
+        // 引擎日志/诊断条目会随对局不断增长：固定在所有模块的最后。
+        pref("diagnostics", ModuleZone::Left),
     ]
 }
 
@@ -774,6 +775,17 @@ impl AppConfig {
             if let Some(engines) = self.ui.modules.iter_mut().find(|pref| pref.id == "engines") {
                 engines.enabled = true;
             }
+        }
+        // 旧存档的模块顺序可能把“引擎日志与诊断”夹在左侧栏中间；
+        // 诊断日志会持续增长，统一移到最后，避免把对局记录/棋谱挤到下面。
+        if let Some(index) = self
+            .ui
+            .modules
+            .iter()
+            .position(|pref| pref.id == "diagnostics")
+        {
+            let diagnostics = self.ui.modules.remove(index);
+            self.ui.modules.push(diagnostics);
         }
     }
 

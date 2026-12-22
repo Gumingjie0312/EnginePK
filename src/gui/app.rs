@@ -9,7 +9,8 @@ use crate::cloud::{self, CloudResult, CloudStatus};
 use crate::config::{sync_rule_options, AppConfig, EngineConfig, ModuleZone};
 use crate::engine::{EngineInfo, EngineOption, OptionType};
 use crate::events::{
-    EngineBrief, GameResult, MatchEvent, MatchState, ScheduledSummary, ScoreRow, SearchInfo,
+    EngineBrief, GameResult, MatchEvent, MatchState, ResumeMove, ScheduledSummary, ScoreRow,
+    SearchInfo,
 };
 use crate::i18n;
 use crate::import::{self, ImportedPosition};
@@ -513,6 +514,64 @@ fn preferred_record_path(paths: &[String]) -> Option<PathBuf> {
     paths.first().map(PathBuf::from)
 }
 
+/// 从续下快照的着法重建左侧着法列表、当前局面与上一步高亮。
+fn move_chips_from_resume(
+    initial_fen: &str,
+    moves: &[ResumeMove],
+) -> (Vec<MoveChip>, Option<XiangqiPosition>, Option<(u8, u8)>) {
+    let mut replay = XiangqiPosition::from_fen(initial_fen).ok();
+    let mut chips = Vec::with_capacity(moves.len());
+    for prior in moves {
+        let fen_after = replay.as_mut().and_then(|position| {
+            let mv = XiangqiMove::from_str(&prior.uci).ok()?;
+            let next = position.apply_legal(mv).ok()?;
+            *position = next;
+            Some(position.to_fen())
+        });
+        chips.push(MoveChip {
+            ply: prior.ply,
+            side: prior.side,
+            uci: prior.uci.clone(),
+            notation: prior.notation.clone(),
+            check: prior.check,
+            fen_after,
+        });
+    }
+    let board = chips
+        .last()
+        .and_then(|chip| chip.fen_after.as_deref())
+        .and_then(|fen| XiangqiPosition::from_fen(fen).ok())
+        .or(replay);
+    let last_move = chips.last().and_then(|chip| {
+        XiangqiMove::from_str(&chip.uci)
+            .ok()
+            .map(|mv| (mv.from, mv.to))
+    });
+    (chips, board, last_move)
+}
+
+/// 可增长列表/日志区块统一使用的“收起/展开”小开关。
+fn collapse_toggle_button(ui: &mut Ui, collapsed: bool) -> bool {
+    let (arrow, tooltip) = if collapsed {
+        (
+            ">",
+            i18n::t(
+                "展开这个列表；展开后仍会保留标题与数量",
+                "Expand this list; its heading and count stay visible",
+            ),
+        )
+    } else {
+        (
+            "v",
+            i18n::t(
+                "收起这个列表；收起后仍会保留标题与数量",
+                "Collapse this list; its heading and count stay visible",
+            ),
+        )
+    };
+    ui.small_button(arrow).on_hover_text(tooltip).clicked()
+}
+
 fn split_args(input: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
@@ -838,6 +897,8 @@ pub struct GuiApp {
     last_evaluations: Vec<crate::events::EvaluationPoint>,
     /// 缓存：仅当棋盘局面变化时重新验证的合法局面状态。
     board_valid_cache: Option<(String, Option<XiangqiPosition>)>,
+    /// 可能不断增多的列表/日志区块的收起状态（跨重绘保留，按区块 id 记录）。
+    collapsed_sections: HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -1049,6 +1110,7 @@ impl GuiApp {
             engine_diagnostics: Vec::new(),
             last_evaluations: Vec::new(),
             board_valid_cache: None,
+            collapsed_sections: HashSet::new(),
         };
         let theme_name = app.config.ui.theme.clone();
         let density = app.config.ui.density.clone();
@@ -1514,9 +1576,19 @@ impl GuiApp {
                 black,
                 initial_fen,
                 time_control,
+                resume_moves,
+                resume_evaluations,
+                resume_clocks_ms,
                 ..
             } => {
-                let board = XiangqiPosition::from_fen(initial_fen).unwrap_or_default();
+                let (chips, board, last_move) = move_chips_from_resume(initial_fen, resume_moves);
+                let board = board
+                    .unwrap_or_else(|| XiangqiPosition::from_fen(initial_fen).unwrap_or_default());
+                let evaluations = resume_evaluations
+                    .iter()
+                    .cloned()
+                    .map(|point| (point.ply, point))
+                    .collect();
                 self.parallel_games.insert(
                     *game,
                     ParallelGameState {
@@ -1526,11 +1598,11 @@ impl GuiApp {
                         black: black.clone(),
                         initial_fen: initial_fen.clone(),
                         board_position: board,
-                        board_last_move: None,
-                        last_moves: Vec::new(),
+                        board_last_move: last_move,
+                        last_moves: chips,
                         thoughts: Default::default(),
-                        evaluation_points: Default::default(),
-                        clocks: [time_control.game_time_ms; 2],
+                        evaluation_points: evaluations,
+                        clocks: resume_clocks_ms.unwrap_or([time_control.game_time_ms; 2]),
                         finished: false,
                         result: None,
                         result_label: String::new(),
@@ -1569,6 +1641,35 @@ impl GuiApp {
                     }
                     state.board_last_move =
                         XiangqiMove::from_str(uci).ok().map(|mv| (mv.from, mv.to));
+                }
+            }
+            MatchEvent::Thinking {
+                side,
+                ply,
+                pondering,
+                info: Some(info),
+                pv_notation,
+                ..
+            } => {
+                // 后台盘的思考流不更新焦点思考面板，但同样把前台主变评分
+                // 记入该盘自己的评估曲线，停止保存后切到该盘也能恢复。
+                if let Some(state) = self.parallel_games.get_mut(&game) {
+                    if !*pondering
+                        && info.multipv.unwrap_or(1) == 1
+                        && state.board_position.side_to_move() == *side
+                    {
+                        if let Some(score) = info.score.as_deref() {
+                            if let Some(mut point) = crate::events::EvaluationPoint::from_score(
+                                score, *side, *ply, info.depth,
+                            ) {
+                                if let Some(best) = info.pv.first() {
+                                    point.best_move = Some(best.clone());
+                                    point.best_notation = pv_notation.first().cloned();
+                                }
+                                state.evaluation_points.insert(*ply, point);
+                            }
+                        }
+                    }
                 }
             }
             MatchEvent::GameEnd {
@@ -1741,6 +1842,9 @@ impl GuiApp {
                 initial_fen,
                 opening,
                 time_control,
+                resume_moves,
+                resume_evaluations,
+                resume_clocks_ms,
                 ..
             } => {
                 self.current_game = Some(game);
@@ -1749,14 +1853,36 @@ impl GuiApp {
                 self.current_red = Some(red);
                 self.current_black = Some(black);
                 self.current_initial_fen = initial_fen.clone();
-                self.evaluation_points.clear();
+                self.evaluation_points = resume_evaluations
+                    .iter()
+                    .cloned()
+                    .map(|point| (point.ply, point))
+                    .collect();
                 self.thoughts = [ThoughtState::default(), ThoughtState::default()];
-                self.last_moves.clear();
-                self.clocks = [time_control.game_time_ms; 2];
+                self.clocks = resume_clocks_ms.unwrap_or([time_control.game_time_ms; 2]);
                 self.clock_anchor = None;
                 self.sync_board_from_fen(&initial_fen, None, true);
+                if resume_moves.is_empty() {
+                    self.last_moves.clear();
+                } else {
+                    let (chips, board, last_move) =
+                        move_chips_from_resume(&initial_fen, &resume_moves);
+                    self.last_moves = chips;
+                    if let Some(board) = board {
+                        self.board_position = board;
+                    }
+                    self.board_last_move = last_move;
+                    self.board_move_animation = None;
+                    self.clear_board_selection();
+                }
                 if let Some(label) = opening {
                     self.status_message = format!("本盘开局：{label}");
+                }
+                if !resume_moves.is_empty() {
+                    self.status_message = format!(
+                        "继续未完成棋谱：第 {game} 盘，直接从第 {} 步接着下",
+                        resume_moves.len() + 1
+                    );
                 }
                 self.mark_session_dirty();
             }
@@ -2099,7 +2225,14 @@ impl GuiApp {
                 }
                 if aborted {
                     self.phase = Phase::Idle;
-                    self.set_notice("对战已停止；已经完成的对局棋谱仍保存在棋谱目录。", false);
+                    if self.session.is_none() {
+                        self.set_notice(
+                            "对战已停止；本次对战记录未保存，已归档的完整棋谱仍保留。",
+                            false,
+                        );
+                    } else {
+                        self.set_notice("对战已停止；已经完成的对局棋谱仍保存在棋谱目录。", false);
+                    }
                 } else {
                     self.phase = Phase::Finished;
                     let seconds = elapsed_ms as f64 / 1000.0;
@@ -2132,13 +2265,13 @@ impl GuiApp {
         while let Ok(message) = self.worker_rx.try_recv() {
             messages.push(message);
         }
-        let thinking_key = |message: &WorkerMsg| -> Option<(u64, Color)> {
+        let thinking_key = |message: &WorkerMsg| -> Option<(u64, u32, Color)> {
             if let WorkerMsg::RunnerEvent {
                 run_id,
-                event: MatchEvent::Thinking { side, .. },
+                event: MatchEvent::Thinking { game, side, .. },
             } = message
             {
-                Some((*run_id, *side))
+                Some((*run_id, *game, *side))
             } else {
                 None
             }
@@ -2468,6 +2601,72 @@ impl GuiApp {
 
     /// 把窗口中的对局进度同步进内存里的任务存档对象。
     fn sync_session(&mut self) {
+        let focus_game = self.current_game;
+        let focus_completed = focus_game.is_some_and(|game| {
+            self.completed_games.contains_key(&game)
+                || self.history.iter().any(|row| row.game == game)
+                || self
+                    .parallel_games
+                    .get(&game)
+                    .is_some_and(|state| state.finished)
+        });
+        let to_session_move = |mv: &MoveChip| SessionMove {
+            ply: mv.ply,
+            side: mv.side,
+            uci: mv.uci.clone(),
+            notation: mv.notation.clone(),
+            check: mv.check,
+        };
+        let current_snapshot = focus_game.map(|game| SessionCurrentGame {
+            game,
+            round: self.round,
+            total_games: self.total_games,
+            red: self.current_red.clone(),
+            black: self.current_black.clone(),
+            initial_fen: self.current_initial_fen.clone(),
+            moves: self.last_moves.iter().map(&to_session_move).collect(),
+            clocks_ms: [
+                self.clock_display(Color::Red),
+                self.clock_display(Color::Black),
+            ],
+            board_fen: self.board_position.to_fen(),
+            evaluations: self.evaluation_points.values().cloned().collect(),
+            ended: focus_completed,
+        });
+        let mut partial_games: Vec<SessionCurrentGame> = Vec::new();
+        if let Some(snapshot) = &current_snapshot {
+            if !focus_completed && !snapshot.moves.is_empty() {
+                partial_games.push(snapshot.clone());
+            }
+        }
+        if self.config.game.parallel_games > 1 {
+            for state in self.parallel_games.values() {
+                // 焦点盘来自上面的 top-level 快照；其余并行盘的棋谱、着法、
+                // 剩余时间与评估也分别保存，续赛时全部恢复到各自当前盘面。
+                if state.finished
+                    || state.game <= self.finished_games
+                    || self.current_game == Some(state.game)
+                    || state.last_moves.is_empty()
+                {
+                    continue;
+                }
+                partial_games.push(SessionCurrentGame {
+                    game: state.game,
+                    round: state.round,
+                    total_games: self.total_games,
+                    red: Some(state.red.clone()),
+                    black: Some(state.black.clone()),
+                    initial_fen: state.initial_fen.clone(),
+                    moves: state.last_moves.iter().map(&to_session_move).collect(),
+                    clocks_ms: state.clocks,
+                    board_fen: state.board_position.to_fen(),
+                    evaluations: state.evaluation_points.values().cloned().collect(),
+                    ended: false,
+                });
+            }
+        }
+        partial_games.sort_by_key(|game| game.game);
+        partial_games.dedup_by_key(|game| game.game);
         let Some(session) = self.session.as_mut() else {
             return;
         };
@@ -2508,28 +2707,8 @@ impl GuiApp {
             .iter()
             .flat_map(|row| row.record_paths.iter().cloned())
             .collect();
-        session.current_game = self.current_game.map(|game| SessionCurrentGame {
-            game,
-            round: self.round,
-            total_games: self.total_games,
-            red: self.current_red.clone(),
-            black: self.current_black.clone(),
-            initial_fen: self.current_initial_fen.clone(),
-            moves: self
-                .last_moves
-                .iter()
-                .map(|mv| SessionMove {
-                    ply: mv.ply,
-                    side: mv.side,
-                    uci: mv.uci.clone(),
-                    notation: mv.notation.clone(),
-                    check: mv.check,
-                })
-                .collect(),
-            clocks_ms: self.clocks,
-            board_fen: self.board_position.to_fen(),
-            ended: self.history.last().is_some_and(|row| row.game == game),
-        });
+        session.current_game = current_snapshot;
+        session.partial_games = partial_games;
         session.saved_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     }
 
@@ -2645,6 +2824,12 @@ impl GuiApp {
                     }
                 })
                 .collect();
+            self.evaluation_points = current
+                .evaluations
+                .iter()
+                .cloned()
+                .map(|point| (point.ply, point))
+                .collect();
             self.clocks = current.clocks_ms;
             if !current.initial_fen.trim().is_empty() {
                 self.current_initial_fen = current.initial_fen.clone();
@@ -2663,6 +2848,56 @@ impl GuiApp {
             self.board_mode = BoardMode::Play;
             self.board_message = None;
             self.clock_anchor = None;
+        }
+        // 并行批次停止时可能同时保存了多盘未完成棋谱；重开后先把它们都恢复
+        // 到并行总览，切换查看任意一盘时不会丢其他盘的状态。
+        if self.config.game.parallel_games > 1 && !session.partial_games.is_empty() {
+            self.parallel_games.clear();
+            for partial in &session.partial_games {
+                let (Some(red), Some(black)) = (partial.red.clone(), partial.black.clone()) else {
+                    continue;
+                };
+                let resume_moves: Vec<ResumeMove> = partial
+                    .moves
+                    .iter()
+                    .map(|mv| ResumeMove {
+                        ply: mv.ply,
+                        side: mv.side,
+                        uci: mv.uci.clone(),
+                        notation: mv.notation.clone(),
+                        check: mv.check,
+                    })
+                    .collect();
+                let (chips, board, last_move) =
+                    move_chips_from_resume(&partial.initial_fen, &resume_moves);
+                let board = board
+                    .or_else(|| XiangqiPosition::from_fen(&partial.board_fen).ok())
+                    .unwrap_or_default();
+                self.parallel_games.insert(
+                    partial.game,
+                    ParallelGameState {
+                        game: partial.game,
+                        round: partial.round,
+                        red,
+                        black,
+                        initial_fen: partial.initial_fen.clone(),
+                        board_position: board,
+                        board_last_move: last_move,
+                        last_moves: chips,
+                        thoughts: Default::default(),
+                        evaluation_points: partial
+                            .evaluations
+                            .iter()
+                            .cloned()
+                            .map(|point| (point.ply, point))
+                            .collect(),
+                        clocks: partial.clocks_ms,
+                        finished: false,
+                        result: None,
+                        result_label: String::new(),
+                    },
+                );
+            }
         }
         self.status_message = if session.can_resume() {
             format!(
@@ -3038,6 +3273,9 @@ impl GuiApp {
                 .unwrap_or_else(|| INITIAL_FEN.to_string());
         }
         if resuming {
+            // 恢复事件（带 resume_moves 的 GameStart）尚未到达前，别让节流
+            // 自动保存用空 last_moves 覆盖刚载入的总/并行续下快照。
+            self.last_session_save = Some(Instant::now());
             self.last_moves.clear();
         }
         self.running = Some(RunningRun {
@@ -3117,21 +3355,32 @@ impl GuiApp {
         ok
     }
 
-    /// 用户确认停止后：先把当前任务（已完成成绩、棋谱、当前盘进度）写入
-    /// match_session.json，再通知 CLI 停止，保证下次打开能“继续上次对局”。
-    fn perform_stop(&mut self) {
+    /// 用户确认停止后：先通知 CLI 立即停所有引擎；`save_record` 时把当前
+    /// 未完成棋谱（并行批次中的各盘）写入任务存档以便下次从当前盘面续下；
+    /// 不保存时删除任务存档并不再写入任何记录。
+    fn perform_stop(&mut self, save_record: bool) {
         if self.running.is_none() {
             self.stop_confirm_open = false;
             return;
         }
-        if let Some(session) = self.session.as_mut() {
-            if session.finished_games < session.total_games {
-                session.status = SessionStatus::Active;
+        let sent = self.send_control("stop");
+        if save_record {
+            if let Some(session) = self.session.as_mut() {
+                if session.finished_games < session.total_games {
+                    session.status = SessionStatus::Active;
+                }
             }
+            self.session_dirty = true;
+            // 发送 stop 后立刻保存（事件尚未被 poll 前），此时 phase 仍是 Running，
+            // clock_display 能扣掉当前思考已用时间，保存最准确的剩余时间。
+            self.save_session_now();
+        } else if sent {
+            // “停止对战并不保存记录”：丢弃任务存档；已完成的归档棋谱文件不动。
+            self.session = None;
+            self.session_dirty = false;
+            let _ = fs::remove_file(&self.session_path);
         }
-        self.session_dirty = true;
-        self.save_session_now();
-        if self.send_control("stop") {
+        if sent {
             self.pause_requested_ui = false;
             self.phase = Phase::Stopping;
             for thought in &mut self.thoughts {
@@ -3140,12 +3389,19 @@ impl GuiApp {
             if let Some(run) = self.running.as_mut() {
                 run.stop_sent_at = Some(Instant::now());
             }
-            self.set_notice(
-                "已请求停止；对战进度已保存，下次打开可点“继续上次对局”接着下。",
-                false,
-            );
+            if save_record {
+                self.set_notice(
+                    "已立即停止一切引擎思考；当前未完成棋谱已保存，下次打开点“继续上次对局”可直接从当前盘面继续。",
+                    false,
+                );
+            } else {
+                self.set_notice(
+                    "已立即停止一切引擎思考；本次对战记录未保存（棋谱目录中已归档的完整棋谱仍保留）。",
+                    false,
+                );
+            }
         } else {
-            self.set_notice("无法向命令行发送停止指令；当前进度已保存在本机。", true);
+            self.set_notice("无法向命令行发送停止指令；对局仍在进行。", true);
         }
     }
 
@@ -4112,6 +4368,16 @@ impl GuiApp {
         });
     }
 
+    fn section_collapsed(&self, id: &str) -> bool {
+        self.collapsed_sections.contains(id)
+    }
+
+    fn toggle_section(&mut self, id: &str) {
+        if !self.collapsed_sections.remove(id) {
+            self.collapsed_sections.insert(id.to_string());
+        }
+    }
+
     fn engine_card(&mut self, ui: &mut Ui, index: usize) {
         let locked = self.is_locked();
         let Some(engine) = self.config.engines.get(index) else {
@@ -4768,6 +5034,9 @@ impl GuiApp {
     fn history_card(&mut self, ui: &mut Ui) {
         let p = theme::p();
         let mut preview_request: Option<PathBuf> = None;
+        let mut toggle_scoreboard = false;
+        let mut toggle_moves = false;
+        let mut toggle_completed = false;
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
@@ -4790,25 +5059,82 @@ impl GuiApp {
             });
             if !self.scoreboard.is_empty() {
                 ui.add_space(2.0);
+                let scoreboard_collapsed = self.section_collapsed("history.scoreboard");
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    for row in &self.scoreboard {
-                        egui::Frame::new()
-                            .fill(p.panel_alt)
-                            .corner_radius(4.0)
-                            .inner_margin(egui::Margin::symmetric(8, 4))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{}  {:.1} 分  ·  {}胜 {}和 {}负",
-                                        row.name, row.points, row.wins, row.draws, row.losses
-                                    ))
-                                    .size(11.0)
-                                    .color(p.text_soft),
-                                );
-                            });
+                    ui.label(
+                        RichText::new(i18n::pick(
+                            format!("积分榜 · {} 个引擎", self.scoreboard.len()),
+                            format!("Standings · {} engines", self.scoreboard.len()),
+                        ))
+                        .size(12.5)
+                        .strong()
+                        .color(p.text_soft),
+                    );
+                    if collapse_toggle_button(ui, scoreboard_collapsed) {
+                        toggle_scoreboard = true;
                     }
                 });
+                // 每个引擎一行（而不是并排的长条 chip）：名字过长时截断并可悬停
+                // 查看全名，窄侧栏时自动变成“名字 / 战绩”两行，不再撑大最小宽度。
+                for row in self.scoreboard.iter().filter(|_| !scoreboard_collapsed) {
+                    egui::Frame::new()
+                        .fill(p.panel_alt)
+                        .corner_radius(4.0)
+                        .inner_margin(egui::Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            let inner_width = ui.available_width();
+                            if inner_width < 270.0 {
+                                ui.add_sized(
+                                    [inner_width, 18.0],
+                                    egui::Label::new(
+                                        RichText::new(&row.name)
+                                            .size(11.0)
+                                            .color(p.text_soft),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(row.name.clone());
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{:.1} 分 · {}胜 {}和 {}负",
+                                        row.points, row.wins, row.draws, row.losses
+                                    ))
+                                    .size(10.3)
+                                    .color(p.muted),
+                                );
+                            } else {
+                                let stats_width = 150.0;
+                                let name_width = (inner_width - stats_width).max(40.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_sized(
+                                        [name_width, 18.0],
+                                        egui::Label::new(
+                                            RichText::new(&row.name)
+                                                .size(11.0)
+                                                .color(p.text_soft),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(row.name.clone());
+                                    ui.label(
+                                        RichText::new(format!("{:.1} 分", row.points))
+                                            .size(11.0)
+                                            .monospace()
+                                            .color(p.text_soft),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}胜 {}和 {}负",
+                                            row.wins, row.draws, row.losses
+                                        ))
+                                        .size(10.5)
+                                        .color(p.muted),
+                                    );
+                                });
+                            }
+                        });
+                    ui.add_space(3.0);
+                }
             }
             ui.add_space(4.0);
             // ── 着法记录：完整保留、不截断；可滚动并默认跟到最新一着，向上滑可回看更早着法 ──
@@ -4816,6 +5142,7 @@ impl GuiApp {
                 format!("着法记录 · {} 步", self.last_moves.len()),
                 format!("Moves · {} plies", self.last_moves.len()),
             );
+            let moves_collapsed = self.section_collapsed("history.moves");
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(moves_label)
@@ -4823,18 +5150,30 @@ impl GuiApp {
                         .strong()
                         .color(p.text_soft),
                 );
-                if !self.last_moves.is_empty() {
+                if collapse_toggle_button(ui, moves_collapsed) {
+                    toggle_moves = true;
+                }
+                if !moves_collapsed && !self.last_moves.is_empty() {
                     ui.label(
                         RichText::new(i18n::t(
-                            "完整着法 · 向上滚动可回看",
-                            "All plies · scroll up for earlier moves",
+                            "完整着法 · 列表已加高，向上滚动可回看",
+                            "All plies · taller list, scroll up for earlier moves",
                         ))
                         .size(10.5)
                         .color(p.faint),
                     );
                 }
             });
-            if self.last_moves.is_empty() {
+            if moves_collapsed {
+                ui.label(
+                    RichText::new(i18n::pick(
+                        format!("着法记录已收起（{} 步）", self.last_moves.len()),
+                        format!("Move list collapsed ({} plies)", self.last_moves.len()),
+                    ))
+                    .size(10.8)
+                    .color(p.faint),
+                );
+            } else if self.last_moves.is_empty() {
                 ui.label(
                     RichText::new(i18n::t("尚无着法。", "No moves yet."))
                         .size(11.0)
@@ -4845,12 +5184,12 @@ impl GuiApp {
                     .id_salt("move_history_scroll")
                     .stick_to_bottom(true)
                     .auto_shrink([false, false])
-                    .max_height(150.0)
+                    .max_height(360.0)
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         egui::Grid::new("move_history_grid")
                             .num_columns(3)
-                            .spacing([10.0, 3.0])
+                            .spacing([12.0, 5.0])
                             .show(ui, |ui| {
                                 let moves = &self.last_moves;
                                 let mut index = 0usize;
@@ -4859,13 +5198,13 @@ impl GuiApp {
                                     let number = (chip.ply + 1) / 2;
                                     ui.label(
                                         RichText::new(format!("{number}."))
-                                            .size(10.8)
+                                            .size(12.0)
                                             .monospace()
                                             .color(p.faint),
                                     );
                                     if chip.side == Color::Red {
                                         let response = ui.label(
-                                            RichText::new(&chip.notation).size(11.8).color(
+                                            RichText::new(&chip.notation).size(13.2).color(
                                                 if chip.check { p.amber } else { p.text_soft },
                                             ),
                                         );
@@ -4882,7 +5221,7 @@ impl GuiApp {
                                         if index < moves.len() && moves[index].side == Color::Black {
                                             let reply = &moves[index];
                                             let response = ui.label(
-                                                RichText::new(&reply.notation).size(11.8).color(
+                                                RichText::new(&reply.notation).size(13.2).color(
                                                     if reply.check { p.amber } else { p.text_soft },
                                                 ),
                                             );
@@ -4909,7 +5248,7 @@ impl GuiApp {
                                         // 自定义起始局面可能由黑方先走。
                                         ui.label(RichText::new("…").size(11.0).color(p.faint));
                                         let response = ui.label(
-                                            RichText::new(&chip.notation).size(11.8).color(
+                                            RichText::new(&chip.notation).size(13.2).color(
                                                 if chip.check { p.amber } else { p.text_soft },
                                             ),
                                         );
@@ -4946,6 +5285,7 @@ impl GuiApp {
             } else {
                 ui.separator();
                 ui.add_space(3.0);
+                let completed_collapsed = self.section_collapsed("history.completed");
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(i18n::pick(
@@ -4956,17 +5296,27 @@ impl GuiApp {
                         .strong()
                         .color(p.text_soft),
                     );
-                    ui.label(
-                        RichText::new(i18n::t(
-                            "最新在前 · 全部条目直接展开，随侧栏滚动",
-                            "Newest first · every row is listed inline and scrolls with the sidebar",
-                        ))
-                        .size(10.5)
-                        .color(p.faint),
-                    );
+                    if collapse_toggle_button(ui, completed_collapsed) {
+                        toggle_completed = true;
+                    }
+                    if !completed_collapsed {
+                        ui.label(
+                            RichText::new(i18n::t(
+                                "最新在前 · 随侧栏滚动；可收起",
+                                "Newest first · scrolls with the sidebar; collapsible",
+                            ))
+                            .size(10.5)
+                            .color(p.faint),
+                        );
+                    }
                 });
                 ui.add_space(3.0);
-                for row in self.history.iter().rev() {
+                for row in self
+                    .history
+                    .iter()
+                    .rev()
+                    .filter(|_| !completed_collapsed)
+                {
                     egui::Frame::new()
                         .fill(p.panel_alt)
                         .corner_radius(4.0)
@@ -5073,6 +5423,15 @@ impl GuiApp {
                 }
             }
         });
+        if toggle_scoreboard {
+            self.toggle_section("history.scoreboard");
+        }
+        if toggle_moves {
+            self.toggle_section("history.moves");
+        }
+        if toggle_completed {
+            self.toggle_section("history.completed");
+        }
         if let Some(path) = preview_request {
             self.open_record_file(&path);
         }

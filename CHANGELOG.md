@@ -1,5 +1,18 @@
 # 更新日志 / Changelog
 
+## 1.3.0 — 2026-12-22
+
+停止对战三分支（含立即停引擎与未完成棋谱续下）、列表收起开关、日志置底、并行状态区分与新版皮卡鱼超时修复。
+
+- **停止对战三分支与立即停思考**：点击“停止”弹出 `继续对战` / `停止并保存进度` / `停止对战并不保存记录`。确认后先向 CLI 发送 stop，runner 的 `abort_outcome` / `stop_all_engine_search` 立刻对所有前台、后台思考引擎发送 `stop`（并行批次每盘都停），`shutdown_engines` 在 `quit` 前再发一次。**保存**把已完成成绩与所有未完成棋谱快照写入 `match_session.json`；**不保存**删除该存档且不写入任何未完成记录，已归档的完整棋谱保留。
+- **未完成棋谱续下**：新增 `PartialGameResume`（盘号、初始局面、已走着法、剩余时间、评估）与 `ResumeState.partial_games`（serde default，兼容旧续赛 JSON）；`MatchSession.partial_games` 可同时保存并行批次多盘，旧存档回退 `current_game`。runner 重放既有着法恢复 positions/moves/clocks/evaluations，`GameStart` 增 `resume_moves/resume_evaluations/resume_clocks_ms`；GUI 从各盘当前盘面、剩余时间与评估继续，完成时导出包含全部着法的完整棋谱。
+- **新版皮卡鱼（Pikafish 2026）超时修复**：该引擎在必杀/已判负局面会于 `go ponder` 后立即返回 bestmove；旧 runner 把它当“非行棋方 bestmove”丢弃，之后预测不中发 stop 再也等不到第二条，导致 `步时超时` / `停止后台思考超时`。新增 `early_ponder_best` 暂存：预测命中直接采用（不再对已空闲引擎发 ponderhit），预测错误/暂停/停止/重新搜索时丢弃，不再等待 stale bestmove。mock 引擎新增 `--early-ponder-at`。
+- **并行思考隔离**：`poll_workers` 的 Thinking 合并键加入盘号 `(run_id, game, side)`；后台盘的评估写入各自 `evaluation_points`，切换或续下该盘仍能看到局势图。
+- **列表收起与日志置底**：`diagnostics` 模块固定排最后（旧配置由 `normalize_modules` 自动迁移）；新增统一纯箭头开关（`>` 展开 / `v` 收起，悬停有说明），覆盖引擎列表、思考过程、对局记录中的积分榜/着法记录/已完成对局、并行总览、导入局面、历史棋谱、云库结果、联赛积分榜与赛程。
+- **并行状态区分**：并行总览进行中的盘排前，琥珀色边框 + `● 进行中`；已完成盘灰底/灰绿边框 + `✓ 已完成` 与结果；标题汇总“进行中 X 盘 · 已完成 Y 盘”。
+- **着法记录放大**：左侧着法记录字号 11.8→13.2、步号 10.8→12.0、行距 3→5，滚动区 150→360px，可同时看到更多着法。
+- **测试**：**100 项通过、2 项联网忽略**；新增 `session_resume_state_carries_partial_games_and_legacy_current_game`、`parallel_partial_games_resume_from_current_position_and_clocks`、`early_ponder_bestmove_is_kept_for_the_next_turn`，并新增模块顺序（诊断置底）断言。
+
 ## 1.2.0 — 2026-12-21
 
 多盘并行对局、联赛编排与对战关系图、停止确认与任务保存、全页设置界面和交互修复。
@@ -9,18 +22,23 @@
 - **双视角局势图**：同一张图绘制红方视角与黑方视角两条镜像折线；实时统计与棋谱复盘共用，悬停同时显示双方评分与最佳着法。
 - **NPS 与预测局面悬停**：NPS 独立框放在红/黑方思考模块中（k/M 紧凑显示），左侧引擎卡片不显示 NPS 并缩小内边距/字号、文件名并入元信息行；思考流不再显示“NPS · 推测步：”前缀；悬停思考条目/NPS 框显示主变终点迷你棋盘；左侧着法记录与复盘着法列表悬停显示该步之后的局面。
 - **引擎联赛**：新增 `GameConfig.league { enabled, name, legs }`、`build_league_schedule` 圆桌轮转与 `--league --league-name --league-legs`；新增主区「引擎联赛」模块（流程提示、应用联赛设置、开始联赛、实时积分榜/冠军/分轮赛程与结果）。总盘数必须等于循环次数×组合数，否则给出明确错误。
-- **停止确认与保存进度**：点击“停止”不再直接中断，先显示“停止对战并保存进度？”确认框；确认后先写 `match_session.json`（已完成成绩/棋谱/当前盘局面与着法）再通知 CLI 停止，下次可“继续上次对局”。未完成当前盘不归档完整棋谱，续赛从该盘起始局面重开。
+- **停止确认、立即停思考与未完成棋谱续下**：点击“停止”弹出确认框：`继续对战` / `停止并保存进度` / `停止对战并不保存记录`。确认后先向 CLI 发送 stop；runner 的 `abort_outcome`/`shutdown_engines` 立刻向所有前台、后台思考引擎发送 `stop` 再 `quit`，不再等当前步走完。**保存**时把已完成成绩及所有未完成棋谱快照（`PartialGameResume`：盘号、初始局面、已走着法、剩余时间、评估）写入 `match_session.json`；可同时保存并行批次多盘。下次“继续上次对局”让 runner 重放既有着法恢复 positions/moves/clocks/evaluations，`GameStart` 带 `resume_moves/resume_evaluations/resume_clocks_ms`，GUI 从各自当前盘面续下（不是从头重开），完成时导出包含全部着法的完整棋谱。**不保存**时删除 `match_session.json` 并停用会话，不写入任何未完成记录；已归档的完整棋谱保留。
 - **设置面板重构、全页显示与顶部“联赛”选项卡**：顶部设置不再使用固定高度浮层，点任一设置选项卡会在顶栏以下显示占满主区域的设置页（`draw_settings_page`），内容高度随窗口并整体滚动，所有赛制/开局/时间/对局选项/棋规说明都完整可见。新增顶部“联赛”选项卡：启用联赛轮转编排、名称、循环次数（1～4）与并行盘数都可直接设置；勾选“启用联赛轮转编排”立即生效并把总盘数自动设为 循环次数 × 组合数，无需再点“应用”。主区域“引擎联赛”模块内的复选框/名称/赛制/并行盘数也改为修改即自动应用，消除“点启用没反应”。对战设置仍为 赛制 → 开局方式 → 时间控制 → 对局选项 → 棋规说明 五个分组卡片；开局方式为“关闭（初始局面）/ 开局库 / 随机开局”三段按钮。移除浮层后，ComboBox 选项点击更不会被外部点击逻辑误关。
 - **对局记录的查看与下方历史棋谱统一**：左侧“对局记录”行的“查看”现在与下方“历史棋谱”列表共用归档文件选取顺序（按归档列表最新修改优先；找不到时优先 JSON、其次 PGN/TXT）和同一个 `open_record_file` 预览窗口，不再因优先取 PGN 而缺少 JSON 的评估曲线等复盘界面。顺手修复 `tests/config_ui.rs` 在 Linux/macOS 上把 `D:/...` 当绝对路径导致的发布 CI 失败（改用系统临时目录）。
 - **局势图跟随局面 + 竖针/当前分数**：`draw_evaluation_chart(ui, points, current_step, clickable)` 新增当前步与可点击参数，横轴改按已走步数（评估点 `ply-1`）显示；统计面板传 `last_moves.len()`，棋谱复盘传回放 `step`。图上绘制琥珀色竖针（当前点红/蓝圆环）并在右上角显示当前分数（红/黑方视角）；尚未拿到新评估时显示最近一步分数，悬停仍显示任意点详情。
 - **局势图点击跳转与着法手形光标**：状态图 `Sense::click`，点击任意位置直接跳到该步（预览窗口改 `preview.step`；统计模块调用 `open_current_game_review_at` 用当前盘着法/FEN/评估构造临时只读 `RecordView`，打开“当前对局”预览并定位到该步，不修改主棋盘）。所有带迷你局面悬停的着法/思考文字（左侧着法记录、思考流、复盘着法、NPS 框）加上 `on_hover_cursor(PointingHand)`，只改鼠标样式，点击文字不跳转。
+- **局势图平滑曲线**：`draw_evaluation_chart` 先按 ply 排序去重，再用 Fritsch–Carlson 单调三次 Hermite（PCHIP）插值把节点连成平滑曲线；曲线经过每个真实节点且不过冲/下探到 0（正值区间不会出现假的 0 节点）；节点圆点、当前竖针、悬停与点击跳转保持原位置和功能。
+- **对局记录积分榜不再撑宽左侧栏**：把并排的引擎积分 chip 改为每个引擎一行；宽侧栏时引擎名可截断（悬停看全名）并以固定列显示积分/胜和负，窄侧栏时自动折成“名字 + 战绩”两行，长引擎名不再迫使左侧模块保持很宽。
 - **多盘并行与联赛关系图**：新增 `GameConfig.parallel_games`（1..=8，默认 1）与 `--parallel-games N`，对战菜单和联赛模块均可设置；每批 N 盘各自独立引擎进程/局面/计时/日志/序列号，批次全部完成后协调器按赛程顺序提交 Progress/积分/统计，两引擎与多引擎联赛均适用。主棋盘上方新增并行总览（每盘状态、最后一步、“查看”聚焦）；联赛模块新增可点击的对战关系图（节点=引擎、连线=对局，多循环弧线错开、按结果/进行中着色，悬停显示盘号/结果，点击进入该盘：内存盘切主棋盘、归档盘开棋谱预览）。
 - **原生化视觉**：石墨/夜蓝/暖褐/浅色低饱和中性主题，统一小圆角、细描边、扁平顶栏选项卡与底部选中线，紧凑间距；菜单内容可滚动，避免底部开局设置被挤出屏幕。
 - **开局修复**：GUI 临时运行快照把相对开局库路径解析为绝对路径，避免把配置目录相对路径交给临时目录而找不到开局库；新增 GUI 快照下随机开局与相对开局库的端到端回归测试；修复思考事件合并丢失最后带 `info` 的事件（导致箭头/NPS 停在旧值或为空）。
 - **XQB / OBK 开局库导入**：新增 `rusqlite`（bundled SQLite）依赖；`.xqb` 读取标准 `book` 表并按 90 格局面位流键解码出合法 FEN（验证参考示例的完整局面键）；`.obk` 读取 `bhobk` 表、使用兼容的 Zobrist 表（`src/opening/obk_zobrist.rs`，初始局面键与公开已知值一致）从起始局面 BFS 遍历出所有可达开局，支持未加密的标准库与 `vkey` 的 INTEGER/REAL/文本形态。文件选择器增加 XQB/OBK 过滤；文本 FEN/moves 仍兼容。
 - **并行批次统一开局/随机种子**：`prepare_opening_with_seed_game` 按批首盘号取种子，同批所有对局共享同一个开局库条目或同一随机走法序列（同一 FEN，标签注明“本批统一”），下一批重新按批首抽取；顺序模式保持每盘按盘号抽取。两引擎与联赛共用此逻辑。
 - **发布流程**：`release.yml` 构建 Windows/Linux 四目标并直接发布 Release；macOS 两目标移入独立的 `release-macos.yml`（workflow_dispatch，可用时把 `.tar.gz/.dmg/SHA256SUMS-macos` 补传到已有 Release），不再因为 GitHub macOS runner 排队而阻塞 Windows/Linux Release。
-- **测试**：**96 项通过、2 项联网忽略**；新增 XQB 局面键解码与 SQLite 读取、OBK Zobrist 已知初始键与 BFS 遍历、并行批次共享随机开局单元测试，以及 `engine_flow` 中 `parallel_batch_shares_one_random_opening_and_next_batch_reseeds` 端到端测试；此前的联赛/并行提交/停止确认/设置页回归测试仍通过。
+- **并行思考隔离修正**：`poll_workers` 的 Thinking 合并键加入盘号 `(run_id, game, side)`，避免同帧并行多盘同侧思考流被误合并错盘；后台盘的 Thinking 评估也更新到自己的 `evaluation_points`，停止保存后切换/续下仍能看到该盘局势图。
+- **列表收起与并行状态区分**：引擎日志与诊断模块固定移到最后（旧配置由 `normalize_modules` 自动迁移）；可增长区块增加统一的纯箭头开关（`>` 展开 / `v` 收起，悬停有说明）：引擎列表、思考过程、对局记录中的积分榜/着法记录/已完成对局、并行对局总览、导入局面列表、历史棋谱、云库结果、联赛积分榜与赛程。并行对局总览的进行中盘排前，用琥珀色边框 + `● 进行中` 徽标；已完成盘用灰底/灰绿边框 + `✓ 已完成` 徽标和结果，标题同时汇总“进行中 X 盘 · 已完成 Y 盘”。左侧着法记录字号加大（着法 11.8→13.2、步号 10.8→12.0、行距 3→5）且滚动区高度 150→360，能同时看到更多着法。
+- **Pikafish 2026 后台思考提前返回 bestmove 修复**：新皮卡鱼在必杀/已判负等局面会在 `go ponder` 后立刻返回 bestmove，而旧 runner 把它当“非行棋方 bestmove”丢弃，之后预测不中发 stop 再也等不到第二条，出现 `步时超时` 或 `停止后台思考超时`。`GameSession` 新增 `early_ponder_best` 暂存；预测命中直接采用（不再给已空闲引擎发 ponderhit），预测错误/暂停/停止时丢弃且不等待 stale bestmove，并新增 mock 引擎 `--early-ponder-at` 与 `early_ponder_bestmove_is_kept_for_the_next_turn` 回归测试。
+- **测试**：**100 项通过、2 项联网忽略**；新增 `session_resume_state_carries_partial_games_and_legacy_current_game`、`parallel_partial_games_resume_from_current_position_and_clocks`、`early_ponder_bestmove_is_kept_for_the_next_turn`；此前的平滑/联赛/并行/XQB/OBK 等回归测试仍通过。
 
 ## 1.1.0 — 2026-12-21
 

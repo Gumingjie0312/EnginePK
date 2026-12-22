@@ -1506,3 +1506,59 @@ fn stdin_pause_stops_pondering_until_resume_and_stop_aborts_cleanly() {
         )));
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn early_ponder_bestmove_is_kept_for_the_next_turn() {
+    // Pikafish 2026 在必杀/已判负局面会在 `go ponder` 后立即返回 bestmove。
+    // 这个 bestmove 必须在对手行棋期间暂存，预测命中时直接采用，不能当成
+    // “非行棋方 bestmove”丢掉，否则之后会等不到第二条而超时。
+    let dir = temp_case("early-ponder");
+    let config = base_config(
+        &dir,
+        vec![
+            mock_engine(
+                "red",
+                "提前返回红",
+                &[
+                    "--style",
+                    "first",
+                    "--delay-ms",
+                    "20",
+                    "--early-ponder-at",
+                    "1",
+                ],
+            ),
+            mock_engine(
+                "black",
+                "提前返回黑",
+                &[
+                    "--style",
+                    "first",
+                    "--delay-ms",
+                    "20",
+                    "--early-ponder-at",
+                    "1",
+                ],
+            ),
+        ],
+        &["red", "black"],
+        json!({
+            "total_games": 1,
+            "ponder": true,
+            "max_plies": 30,
+            "move_time_sec": 1,
+            "game_time_sec": 30
+        }),
+    );
+    let (ok, events, stderr) = run_case(&dir, &config, &[]);
+    assert!(ok, "early ponder match failed: {stderr}");
+    let end = of_type(&events, "match_end");
+    assert_eq!(end.len(), 1);
+    assert_eq!(end[0]["aborted"], false);
+    assert_eq!(end[0]["finished_games"], 1);
+    assert!(
+        events.iter().all(|event| event["type"] != "error"),
+        "应直接采用提前返回的 bestmove，不产生超时：{events:?}"
+    );
+    let _ = fs::remove_dir_all(dir);
+}

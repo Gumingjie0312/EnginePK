@@ -37,6 +37,11 @@ fn old_minimal_config_gets_new_record_and_ui_defaults() {
     assert_eq!(config.ui.language, "zh-CN");
     assert_eq!(config.ui.cloud_score_threshold, 150);
     assert_eq!(config.ui.modules, default_module_prefs());
+    assert_eq!(
+        config.ui.modules.last().map(|pref| pref.id.as_str()),
+        Some("diagnostics"),
+        "会持续增长的引擎日志与诊断默认放在模块最下面"
+    );
     assert_eq!(config.ui.modules.len(), MODULE_IDS.len());
     assert_eq!(
         config.ui.modules.len(),
@@ -288,6 +293,21 @@ fn module_normalization_and_ui_validation() {
             "模块 {id} 恰好出现一次"
         );
     }
+    // 旧配置把诊断夹在中间时，归一化会把它移到所有模块最后。
+    let mut old_order = AppConfig::default();
+    let diagnostics = old_order
+        .ui
+        .modules
+        .iter()
+        .position(|pref| pref.id == "diagnostics")
+        .unwrap();
+    let diagnostics = old_order.ui.modules.remove(diagnostics);
+    old_order.ui.modules.insert(0, diagnostics);
+    old_order.normalize_modules();
+    assert_eq!(
+        old_order.ui.modules.last().map(|pref| pref.id.as_str()),
+        Some("diagnostics")
+    );
     // AppConfig::default 没有引擎，先检查 UI 校验分支。
     let mut bad_theme = config.clone();
     bad_theme.ui.theme = "neon".into();

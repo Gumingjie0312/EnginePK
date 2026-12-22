@@ -28,6 +28,10 @@ pub struct MockArgs {
     /// 第 N 次搜索时异常退出（用于测试引擎崩溃判负）。
     #[arg(long, default_value_t = 0)]
     pub crash_at: u32,
+    /// 第 N 次 `go ponder` 后立刻返回 bestmove（模拟 Pikafish 2026 等在
+    /// 必杀/已判负局面后台思考提前结束），而不是等 ponderhit/stop。
+    #[arg(long, default_value_t = 0)]
+    pub early_ponder_at: u32,
 }
 
 struct MockState {
@@ -41,6 +45,7 @@ struct MockState {
     label: String,
     emitted: u32,
     searches: u32,
+    ponder_starts: u32,
     forced_index: usize,
     ponder_move: Option<(BestMove, bool)>,
     /// UCCI 模式：握手使用 `ucci`/`ucciok`，`go` 使用 `time/opptime`。
@@ -112,6 +117,7 @@ impl MockState {
             label: "mock".to_string(),
             emitted: 0,
             searches: 0,
+            ponder_starts: 0,
             forced_index: 0,
             ponder_move: None,
             ucci: false,
@@ -327,9 +333,14 @@ impl MockState {
         // UCCI 的 `go time X opptime Y` 没有 `ponder` 时按常规搜索；若请求了
         // `go ponder` 但未给时间，同样直接走一步，保证模拟器不会卡住。
         if pondering {
+            self.ponder_starts = self.ponder_starts.saturating_add(1);
             let legal = self.legal();
             let (best, from_script) = self.prepare_bestmove(&legal);
             self.emit_info(&best);
+            if self.args.early_ponder_at > 0 && self.ponder_starts == self.args.early_ponder_at {
+                self.finish_bestmove(best, from_script, false);
+                return;
+            }
             self.ponder_move = Some((best, from_script));
             return;
         }
@@ -367,6 +378,7 @@ impl MockState {
                     self.position = XiangqiPosition::default();
                     self.forced_index = 0;
                     self.ponder_move = None;
+                    self.ponder_starts = 0;
                 }
                 "ponderhit" => {
                     if let Some((best, from_script)) = self.ponder_move.take() {
