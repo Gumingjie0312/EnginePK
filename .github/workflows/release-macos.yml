@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing GitHub Release tag to add macOS assets to (for example v1.3.0)'
+        description: 'Existing GitHub Release tag to add macOS assets to (for example v1.3.1)'
         required: true
         default: 'v1.3.0'
         type: string

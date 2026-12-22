@@ -6,7 +6,7 @@
 
 **跨平台中国象棋 UCI / UCCI 引擎对战器：原生窗口 + 独立 CLI。** 不内置任何引擎；用你自己的引擎做批量测试、联赛编排与棋谱复盘。
 
-> 当前版本 **1.3.0** · [更新日志](CHANGELOG.md) · [测试报告](docs/TEST_REPORT.md) · [下载最新版](https://github.com/Gumingjie0312/EnginePK/releases/latest)
+> 当前版本 **1.3.1** · [更新日志](CHANGELOG.md) · [测试报告](docs/TEST_REPORT.md) · [下载最新版](https://github.com/Gumingjie0312/EnginePK/releases/latest)
 
 ![EnginePK 主界面](docs/screenshots/gui-main.png)
 
@@ -47,6 +47,7 @@ EnginePK 本身不含棋力，它是**裁判 + 调度器**：
 - **停止确认**（三分支）：`继续对战`；`停止并保存进度`（立即停止所有正在思考的引擎，保存已完成成绩与当前所有未完成棋谱，下次可从当前盘面续下）；`停止对战并不保存记录`（删除任务存档与未完成棋谱，已归档的完整棋谱仍保留）。
 - **并行总览**：`● 进行中`（琥珀边框、排前）与 `✓ 已完成`（灰底 + 结果）用徽标、颜色和底色区分；点“查看”切换主棋盘。
 - **左侧对局记录**：积分榜、着法记录（可上下滚动）、已完成对局，均可收起。
+- **若犯规则强行变招**：在「对战设置 → 对局选项」勾选后，长将 / 长捉等循环违例不直接判负，而是拒绝该着并要求犯例方另选合法着法（`go ... searchmoves`）；没有替代着法或引擎不支持 searchmoves 时回退按规则判负。CLI：`--force-change-move`。
 - **设置页**：顶部菜单打开整页设置（赛制 → 开局 → 时间 → 对局选项 → 棋规说明）。
 
 ![并行对局：进行中与已完成徽标](docs/screenshots/gui-parallel.png)
@@ -103,7 +104,7 @@ cargo build --release --bins
 cargo test
 ```
 
-自动化测试 **100 项通过、2 项忽略**（联网的云库与 GitHub Releases 检查）。详见 [docs/TEST_REPORT.md](docs/TEST_REPORT.md) 与 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+自动化测试 **103 项通过、2 项忽略**（联网的云库与 GitHub Releases 检查）。详见 [docs/TEST_REPORT.md](docs/TEST_REPORT.md) 与 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
 ## 边界与许可
 

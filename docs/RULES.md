@@ -1,6 +1,6 @@
 # EnginePK 棋规与计时说明
 
-本文档描述 `EnginePK 1.3.0`（Cargo 包版本 `1.3.0`）裁决器的边界。`game.rule` / JSON 配置代码为 `chinese`、`asian`、`tian_tian`、`world`、`computer`、`allow_chase`、`no_judgement`；CLI `--rule` 用连字符形式（如 `tian-tian`、`allow-chase`、`no-judgement`）。界面均标注“简化”。
+本文档描述 `EnginePK 1.3.1`（Cargo 包版本 `1.3.1`）裁决器的边界。`game.rule` / JSON 配置代码为 `chinese`、`asian`、`tian_tian`、`world`、`computer`、`allow_chase`、`no_judgement`；CLI `--rule` 用连字符形式（如 `tian-tian`、`allow-chase`、`no-judgement`）。界面均标注“简化”。
 
 > **重要**：这些是为引擎自动对战设计的、确定且可复现的简化裁决规则，不是中国象棋协会《象棋竞赛规则》、世界象棋联合会《世界象棋规则》或腾讯天天象棋平台的完整认证实现。“长杀”“一将一杀”、假根子、联合捉子、兵卒特殊捉、天天象棋的“提示强制变招”交互等**没有**完整实现。正式比赛/平台对局请以官方裁判为准。
 
@@ -176,3 +176,20 @@ tian_tian_patterns(positions, moves):
 - `tests/xiangqi_rules.rs`（18 项）覆盖六套传统规则差异、亚规第二次出现即判长将负、60 回合自然限着、将死/困毙/子力不足、中文纵线记谱、FEN 校验、perft 44/1920/79666，以及新增的天天象棋：单子长将第 7 次判负、长捉同一子第 7 次判负、轮捉不同子允许、非将非捉第 5 次重复才和棋。
 - `src/variant/xiangqi/rules.rs` 内 4 个单元测试：天天象棋一子/两子/三子以上检查上限 6/12/18、长捉同一子 6 回合、交替将捉 12/18 回合、双方互长将/互长捉和棋、长将对长捉处罚长将方、双方同时超限和棋。
 - `tests/engine_flow.rs` 通过真实 `enginepk` 子进程端到端验证规则配置值（含天天象棋 `tian_tian` 第 7 次将军判负）、思考摘要、多格式分类导出、Pause/Resume/Stop 等。
+
+## 10. 若犯规则强行变招（`force_change_move`）
+
+默认关闭：按上面的规则直接判负。开启后（「对战设置 → 对局选项 → 若犯规则强行变招」，或 CLI `--force-change-move`），当一步棋会构成循环违例判负（`perpetual_check` / `perpetual_chase` / `cycle_violation`）时不直接终局：
+
+- 若犯例方是刚走子的一方：拒绝该着（不写入棋谱、不计步数，只扣思考用时），把该着加入禁用列表，再以 `go ... searchmoves <其余合法着>` 让同一方重走；
+- 若犯例方是下一着要走的一方（例如一方连续长将、对方应将后形成第三次重复）：禁止犯例方刚才走过的着法，让它这一回合另选合法着法；
+- 若犯例方已无别的合法着，或引擎无视 `searchmoves` 又走回被禁着法，则仍按原规则判负；
+- 该选项只改变「循环违例」的处置；将死 / 困毙 / 60 回合 / 子力不足等终局不受影响。
+
+### 10.1 规则审查记录（2026-12-22，1.3.1）
+
+复核了 7 套棋规的 `judge` 顺序、`classify_ply`（将 / 捉判定）、`classify_cycle`、`AsiaFinding`、天天象棋连续将捉计数、60 回合计数与子力不足判断。结论：
+
+- 联赛第 16 盘（Pikafish20260925 红 vs pikafish20221022 黑）判「红方长捉」符合本简化中规定义：循环为 黑 车3平4 将 → 红 帅六平五（红车新可吃黑象）→ 黑 车4平3 → 红 帅五平六（红象解除牵制后新可吃黑车）。红方每步都形成「新的合法吃子威胁」，黑方一将一闲，故红负。已加回归测试 `chinese_long_chase_counts_check_evasion_and_unpin_threats`。
+- 该判罚与皮卡鱼内置 `Repetition Rule=ChineseRule` 的评估不一致（引擎在同一局面给 `mate 1`、选择继续循环）。引擎的规则选项只影响它自己的搜索评估，最终裁决由 EnginePK 独立完成；如不想让引擎自动套用该选项，可在引擎卡片里把 `Repetition Rule` 改回默认（`AsianRule`）。
+- 本次审查未发现新的判定代码错误；已知简化偏差（杀、兑、献、拦、抽吃、假根 / 少根、兵卒联合捉等）仍是本版本的边界。

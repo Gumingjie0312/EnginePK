@@ -346,6 +346,10 @@ pub struct GameConfig {
     /// 同时进行的对局批大小（1 = 顺序；2..=8 = 每批并行对弈，按赛程顺序统一记分）。
     #[serde(default = "default_parallel_games")]
     pub parallel_games: u32,
+    /// 若犯规则强行变招：循环违例（长将 / 长捉等）时不直接判负，而是拒绝该着，
+    /// 并要求同一方另选合法着法（通过 UCI `go ... searchmoves` 限制）。
+    #[serde(default)]
+    pub force_change_move: bool,
 }
 
 impl Default for GameConfig {
@@ -370,6 +374,7 @@ impl Default for GameConfig {
             confidence: 0.95,
             league: LeagueConfig::default(),
             parallel_games: default_parallel_games(),
+            force_change_move: false,
         }
     }
 }

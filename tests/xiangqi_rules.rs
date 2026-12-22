@@ -656,3 +656,20 @@ fn tian_tian_quiet_repetition_draws_at_fivefold_not_threefold() {
         })
     );
 }
+
+#[test]
+fn chinese_long_chase_counts_check_evasion_and_unpin_threats() {
+    // 2026-12-22 联赛第 16 盘实际出现的循环（Pikafish20260925 vs pikafish20221022）：
+    // 黑 车3平4 将 → 红 帅六平五 → 黑 车4平3 → 红 帅五平六，循环两次后第三次重复。
+    // 红方两步都形成新的合法吃子威胁（红车捉黑象、红象捉黑车）→ 长捉判负。
+    let fen = "R1b1kab2/4a4/9/9/6p1C/2r1P4/P3c4/4B4/4A4/3K1AB2 b - - 4 30";
+    let cycle = ["c4d4", "d0e0", "d4c4", "e0d0"];
+    let moves: Vec<&str> = cycle.iter().chain(cycle.iter()).copied().collect();
+    let (positions, moves) = play(fen, &moves);
+    let report = classify_cycle(&positions, &moves, 0, moves.len());
+    assert_eq!(report.red, Conduct::Chase);
+    assert_eq!(report.black, Conduct::None);
+    let verdict = judge_after(&positions, &moves, RuleSet::Chinese).expect("第三次重复应终局");
+    assert_eq!(verdict.winner(), Some(Color::Black));
+    assert_eq!(verdict.reason(), EndReason::PerpetualChase);
+}

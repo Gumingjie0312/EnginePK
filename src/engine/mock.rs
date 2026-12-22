@@ -48,6 +48,8 @@ struct MockState {
     ponder_starts: u32,
     forced_index: usize,
     ponder_move: Option<(BestMove, bool)>,
+    /// `go ... searchmoves ...` 限定的可选着法（UCI 标准）；用于“若犯规则强行变招”回归。
+    search_moves: Option<Vec<String>>,
     /// UCCI 模式：握手使用 `ucci`/`ucciok`，`go` 使用 `time/opptime`。
     ucci: bool,
 }
@@ -120,6 +122,7 @@ impl MockState {
             ponder_starts: 0,
             forced_index: 0,
             ponder_move: None,
+            search_moves: None,
             ucci: false,
         }
     }
@@ -265,7 +268,17 @@ impl MockState {
     }
 
     fn start_normal_search(&mut self, check_script: bool) {
-        let legal = self.legal();
+        let mut legal = self.legal();
+        if let Some(allowed) = &self.search_moves {
+            let filtered: Vec<XiangqiMove> = legal
+                .iter()
+                .copied()
+                .filter(|mv| allowed.iter().any(|text| text == &mv.to_string()))
+                .collect();
+            if !filtered.is_empty() {
+                legal = filtered;
+            }
+        }
         let (best, from_script) = self.prepare_bestmove(&legal);
         self.emit_info(&best);
         if check_script && self.args.delay_ms > 0 {
@@ -330,6 +343,10 @@ impl MockState {
     fn handle_go(&mut self, rest: &str) {
         let tokens: Vec<&str> = rest.split_whitespace().collect();
         let pondering = tokens.iter().any(|token| *token == "ponder");
+        self.search_moves = tokens
+            .iter()
+            .position(|token| *token == "searchmoves")
+            .map(|index| tokens[index + 1..].iter().map(|s| s.to_string()).collect());
         // UCCI 的 `go time X opptime Y` 没有 `ponder` 时按常规搜索；若请求了
         // `go ponder` 但未给时间，同样直接走一步，保证模拟器不会卡住。
         if pondering {

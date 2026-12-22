@@ -1,4 +1,4 @@
-# EnginePK 全功能测试报告（0.2.0 / 0.3.0 / 1.0.0 / 1.1.0 / 1.2.0 / 1.3.0）
+# EnginePK 全功能测试报告（0.2.0 / 0.3.0 / 1.0.0 / 1.1.0 / 1.2.0 / 1.3.0 / 1.3.1）
 
 - 测试日期：2026-12-21
 - 测试环境：Windows 11 专业版（NT 10.0.26300），x64；Rust 1.100.1 / Cargo 1.100.1（GNU 工具链）
@@ -272,3 +272,11 @@
 
 - **自动化**：`cargo test --all-targets` 为 **100 passed, 2 ignored**。新增 `session_resume_state_carries_partial_games_and_legacy_current_game`（多盘未完成棋谱随存档保存、排序去重、旧存档 `current_game` 回退、`ended` 过滤）、`parallel_partial_games_resume_from_current_position_and_clocks`（并行 3 盘取基准前两步构造 `partial_games`，续赛 3 个 GameStart 均带 2 步 `resume_moves`，无 ply1/2 的 MovePlayed，首个新着为 ply3，首个 TurnStart 恢复 15,000/16,000 ms，最终完成 3 盘）、`early_ponder_bestmove_is_kept_for_the_next_turn`（mock `--early-ponder-at`，`go ponder` 后立即返回 bestmove，runner 暂存并在预测命中时直接采用，不产生超时/错误事件）；`config_ui` 新增“诊断模块默认置底 + 旧顺序归一化置底”断言。
 - **手工验证**：两个解压目录的实际对局产生 `logs/crashes` 后，用日志中的真实局面单独运行最新 Pikafish，确认 `go ponder` 后约 3ms 即返回 bestmove（不再等 ponderhit/stop），与修复后行为一致；`enginepk.exe --version` 输出 `enginepk 1.3.0`。
+
+## 11. 1.3.1 增补：规则审查与“若犯规则强行变招”
+
+- 全量 `cargo test --all-targets`：**103 passed, 2 ignored**。
+- 新增 `chinese_long_chase_counts_check_evasion_and_unpin_threats`：用联赛第 16 盘的实际循环复现（黑 车3平4 将 → 红 帅六平五 → 黑 车4平3 → 红 帅五平六），`classify_cycle` 得红方 `Chase`、黑方 `None`，中规第三次重复判黑胜 `perpetual_chase`。
+- 新增 `force_change_move_rejects_perpetual_check_move_and_continues`：mock 引擎支持 `searchmoves` 后，开启 `force_change_move` 时长将循环的违例着法被拒绝，对局继续超过第 8 步，产生「强行变招」日志，终局不再是被判 `perpetual_check`（犯例方是下一手要走的一方）。
+- 新增 `force_change_move_rejects_the_movers_long_chase_and_retries`：用联赛第 16 盘的实际循环，第 8 步红方走成第三次重复（犯例方就是刚走子的一方）时该着被拒绝并重搜，对局继续，终局不再是 `perpetual_chase`。
+- 手工：核对第 16 盘着法与裁决（红车 a9→c9 黑象、红象 e2→c4 黑车均为走后新出现的合法吃子威胁）；皮卡鱼 2026 在 `Repetition Rule=ChineseRule` 下对同局面给 `mate 1`，`AsianRule` 下 `cp 0`（详见 docs/RULES.md 第 10.1 节）。

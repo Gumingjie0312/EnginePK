@@ -1562,3 +1562,125 @@ fn early_ponder_bestmove_is_kept_for_the_next_turn() {
     );
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn force_change_move_rejects_perpetual_check_move_and_continues() {
+    let dir = temp_case("force-change");
+    let config = base_config(
+        &dir,
+        vec![
+            mock_engine(
+                "red",
+                "长将红方",
+                &[
+                    "--style",
+                    "first",
+                    "--script",
+                    CHECK_RED_SCRIPT,
+                    "--delay-ms",
+                    "1",
+                ],
+            ),
+            mock_engine(
+                "black",
+                "应将黑方",
+                &[
+                    "--style",
+                    "first",
+                    "--script",
+                    CHECK_BLACK_SCRIPT,
+                    "--delay-ms",
+                    "1",
+                ],
+            ),
+        ],
+        &["red", "black"],
+        json!({
+            "initial_fen": CHECK_LOOP_FEN,
+            "force_change_move": true,
+            "max_plies": 20
+        }),
+    );
+    let (ok, events, stderr) = run_case(&dir, &config, &[]);
+    assert!(ok, "stderr: {stderr}");
+    let moves = of_type(&events, "move_played");
+    assert!(
+        moves.len() > 8,
+        "长将违例着法被拒绝后应继续对局，实际只走了 {} 步",
+        moves.len()
+    );
+    assert!(
+        events.iter().any(|event| {
+            event["type"] == "log" && event["message"].as_str().unwrap_or("").contains("强行变招")
+        }),
+        "应有“若犯规则强行变招”的日志提示"
+    );
+    let end = of_type(&events, "game_end")[0];
+    assert_ne!(
+        end["reason"], "perpetual_check",
+        "启用强行变招后不应直接按长将判负"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn force_change_move_rejects_the_movers_long_chase_and_retries() {
+    // 联赛第 16 盘的实际循环：红方长捉（红车捉黑象、红象捉黑车），
+    // 第 8 步由红方走成第三次重复——犯例方就是刚走子的一方。
+    let dir = temp_case("force-change-chase");
+    let config = base_config(
+        &dir,
+        vec![
+            mock_engine(
+                "red",
+                "长捉红方",
+                &[
+                    "--style",
+                    "first",
+                    "--script",
+                    "d0e0,e0d0,d0e0,e0d0",
+                    "--delay-ms",
+                    "1",
+                ],
+            ),
+            mock_engine(
+                "black",
+                "循环黑方",
+                &[
+                    "--style",
+                    "first",
+                    "--script",
+                    "c4d4,d4c4,c4d4,d4c4",
+                    "--delay-ms",
+                    "1",
+                ],
+            ),
+        ],
+        &["red", "black"],
+        json!({
+            "initial_fen": "R1b1kab2/4a4/9/9/6p1C/2r1P4/P3c4/4B4/4A4/3K1AB2 b - - 4 30",
+            "force_change_move": true,
+            "max_plies": 20
+        }),
+    );
+    let (ok, events, stderr) = run_case(&dir, &config, &[]);
+    assert!(ok, "stderr: {stderr}");
+    let moves = of_type(&events, "move_played");
+    assert!(
+        moves.len() > 8,
+        "长捉违例着法被拒绝后应继续对局，实际只走了 {} 步",
+        moves.len()
+    );
+    assert!(
+        events.iter().any(|event| {
+            event["type"] == "log" && event["message"].as_str().unwrap_or("").contains("强行变招")
+        }),
+        "应有“若犯规则强行变招”的日志提示"
+    );
+    let end = of_type(&events, "game_end")[0];
+    assert_ne!(
+        end["reason"], "perpetual_chase",
+        "启用强行变招后不应直接按长捉判负"
+    );
+    let _ = fs::remove_dir_all(dir);
+}

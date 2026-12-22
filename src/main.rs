@@ -163,6 +163,9 @@ struct RunArgs {
     /// 不记录引擎原始通信日志，也不生成崩溃诊断文件（覆盖配置中的 engine_logs）
     #[arg(long)]
     no_engine_logs: bool,
+    /// 若犯规则强行变招：循环违例（长将/长捉等）时拒绝该着并要求犯例方另选合法着法（覆盖配置）
+    #[arg(long)]
+    force_change_move: bool,
     /// 续赛：读取上次保存的续赛状态 JSON，跳过已完成的盘次并接着下完剩余对局
     /// （窗口从任务存档生成该文件；一般无需手动填写）
     #[arg(long, value_name = "FILE")]
@@ -640,6 +643,9 @@ fn apply_run_overrides(config: &mut AppConfig, args: &RunArgs) -> Result<()> {
     }
     if args.no_engine_logs {
         config.game.engine_logs = false;
+    }
+    if args.force_change_move {
+        config.game.force_change_move = true;
     }
     if args.flat_records {
         config.game.record_dirs = RecordDirs::flat(&config.output_dir);

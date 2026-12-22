@@ -433,6 +433,9 @@ struct GameSession<'a, V: Variant> {
     pause_requested: bool,
     paused: bool,
     stop_announced: bool,
+    /// “若犯规则强行变招”：本次行棋方已被拒绝的循环违例着法（move_text），
+    /// 重新搜索时用 `go ... searchmoves` 把可选着法限制为其余合法着。
+    force_change_banned: [Vec<String>; 2],
     /// 本局每步的评估（红方视角），写入棋谱 JSON 用于复盘。
     evaluations: BTreeMap<u32, EvaluationPoint>,
     /// 本局引擎日志与崩溃诊断信息。
@@ -532,6 +535,7 @@ impl<'a, V: Variant> GameSession<'a, V> {
             search_modes: [SearchMode::Idle, SearchMode::Idle],
             pending_ponder_prediction: [None, None],
             early_ponder_best: [None, None],
+            force_change_banned: [Vec::new(), Vec::new()],
             pause_requested: false,
             paused: false,
             stop_announced: false,
@@ -1093,6 +1097,35 @@ impl<'a, V: Variant> GameSession<'a, V> {
         }
     }
 
+    /// 本次搜索的 go 命令；“若犯规则强行变招”禁用若干循环违例着法后，追加
+    /// UCI 标准 `searchmoves` 限制为其余合法着（部分 UCCI 引擎不支持该参数，
+    /// 会忽略它；若仍返回被禁着法，则回退为按规则判负）。
+    fn go_command_for_side(&self, side: Color, ponder: bool) -> String {
+        let mut go = self.go_command(side, ponder);
+        if !self.config.game.force_change_move || ponder {
+            return go;
+        }
+        let banned = &self.force_change_banned[side.index()];
+        if banned.is_empty() {
+            return go;
+        }
+        let Some(current) = self.positions.last() else {
+            return go;
+        };
+        let allowed: Vec<String> = self
+            .variant
+            .legal_moves(current)
+            .iter()
+            .map(|mv| self.variant.move_text(current, mv))
+            .filter(|text| !banned.contains(text))
+            .collect();
+        if !allowed.is_empty() {
+            go.push_str(" searchmoves ");
+            go.push_str(&allowed.join(" "));
+        }
+        go
+    }
+
     fn start_search(
         &mut self,
         side: Color,
@@ -1102,7 +1135,7 @@ impl<'a, V: Variant> GameSession<'a, V> {
     ) -> Result<(), String> {
         let _ = serial;
         let position = self.engine_position_command(extra);
-        let go = self.go_command(side, ponder);
+        let go = self.go_command_for_side(side, ponder);
         self.early_ponder_best[side.index()] = None;
         self.search_modes[side.index()] = if ponder {
             SearchMode::Ponder
@@ -1834,6 +1867,62 @@ impl<'a, V: Variant> GameSession<'a, V> {
                         }
                     };
                     let move_text = self.variant.move_text(current, &parsed);
+                    // “若犯规则强行变招”：先在未提交的临时轨迹上裁决；若这一着
+                    // 会构成循环违例判负（长将 / 长捉 / 循环违例），则拒绝该着、
+                    // 把它加入禁用列表，并让同一方通过 searchmoves 另选合法着法。
+                    if self.config.game.force_change_move {
+                        let mut trial_positions = self.positions.clone();
+                        trial_positions.push(applied.position.clone());
+                        let mut trial_moves = self.moves.clone();
+                        trial_moves.push(parsed.clone());
+                        let trial_verdict = {
+                            let view = GameView {
+                                initial: &self.initial_position,
+                                positions: &trial_positions,
+                                moves: &trial_moves,
+                            };
+                            self.variant.judge(view, self.config.game.rule)
+                        };
+                        let violation_reason = match trial_verdict {
+                            Some(Verdict::Win { reason, .. })
+                                if matches!(
+                                    reason,
+                                    EndReason::PerpetualCheck
+                                        | EndReason::PerpetualChase
+                                        | EndReason::CycleViolation
+                                ) =>
+                            {
+                                Some(reason)
+                            }
+                            _ => None,
+                        };
+                        if let Some(reason) = violation_reason {
+                            if !self.force_change_banned[idx].contains(&move_text) {
+                                self.force_change_banned[idx].push(move_text.clone());
+                                let has_alternative =
+                                    self.variant.legal_moves(current).iter().any(|mv| {
+                                        !self.force_change_banned[idx]
+                                            .contains(&self.variant.move_text(current, mv))
+                                    });
+                                if has_alternative {
+                                    // 被拒绝的搜索也消耗时间（但不加秒，也不算一步）。
+                                    let charged = elapsed_ms.min(remaining_before);
+                                    self.clocks[idx] = remaining_before.saturating_sub(charged);
+                                    self.log(
+                                        "warn",
+                                        format!(
+                                            "{}循环违例（{}），按“若犯规则强行变招”拒绝着法 {}，要求另选合法着法",
+                                            self.profile_name(side),
+                                            reason.label_zh(),
+                                            move_text
+                                        ),
+                                    );
+                                    self.search_modes[idx] = SearchMode::Idle;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     // 只在“预算 + 通信宽限”内接收；实际用时照常扣除，但不扣成负数。
                     let charged_ms = elapsed_ms.min(remaining_before);
                     let new_remaining = remaining_before
@@ -1868,7 +1957,65 @@ impl<'a, V: Variant> GameSession<'a, V> {
                         moves: &self.moves,
                     };
                     if let Some(verdict) = self.variant.judge(view, self.config.game.rule) {
+                        // “若犯规则强行变招”另一种情况：循环判负的是下一着要走的一方
+                        // （例如一方连续长将、对方应将后形成第三次重复）。此时不判负，
+                        // 而是禁止犯例方刚才走过的着法，让它在这一回合改走别的合法着。
+                        if self.config.game.force_change_move {
+                            if let Some(winner) = verdict.winner() {
+                                let loser = winner.opposite();
+                                let violation = matches!(
+                                    verdict.reason(),
+                                    EndReason::PerpetualCheck
+                                        | EndReason::PerpetualChase
+                                        | EndReason::CycleViolation
+                                );
+                                if violation && loser == side.opposite() {
+                                    if let Some(last_text) = self
+                                        .move_texts
+                                        .len()
+                                        .checked_sub(2)
+                                        .map(|i| self.move_texts[i].clone())
+                                    {
+                                        if !self.force_change_banned[loser.index()]
+                                            .contains(&last_text)
+                                        {
+                                            self.force_change_banned[loser.index()]
+                                                .push(last_text.clone());
+                                            let has_alternative = self
+                                                .variant
+                                                .legal_moves(
+                                                    self.positions.last().expect("局面存在"),
+                                                )
+                                                .iter()
+                                                .any(|mv| {
+                                                    let current =
+                                                        self.positions.last().expect("局面存在");
+                                                    !self.force_change_banned[loser.index()]
+                                                        .contains(
+                                                            &self.variant.move_text(current, mv),
+                                                        )
+                                                });
+                                            if has_alternative {
+                                                self.log(
+                                                    "warn",
+                                                    format!(
+                                                        "{}循环违例（{}），按“若犯规则强行变招”禁止其刚才的着法 {}，要求另选合法着法",
+                                                        self.profile_name(loser),
+                                                        verdict.reason().label_zh(),
+                                                        last_text
+                                                    ),
+                                                );
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         return self.finish_verdict(verdict);
+                    }
+                    if self.config.game.force_change_move {
+                        self.force_change_banned = [Vec::new(), Vec::new()];
                     }
                     if self.moves.len() as u32 >= self.config.game.max_plies {
                         return self.finish_special_draw(

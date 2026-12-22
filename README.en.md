@@ -6,7 +6,7 @@
 
 **A cross-platform Xiangqi (Chinese chess) UCI / UCCI engine match runner: native window + standalone CLI.** It ships no engines — bring your own to run batch matches, leagues and record reviews.
 
-> Current version **1.3.0** · [Changelog](CHANGELOG.md) · [Test report](docs/TEST_REPORT.md) · [Download the latest release](https://github.com/Gumingjie0312/EnginePK/releases/latest)
+> Current version **1.3.1** · [Changelog](CHANGELOG.md) · [Test report](docs/TEST_REPORT.md) · [Download the latest release](https://github.com/Gumingjie0312/EnginePK/releases/latest)
 
 ![EnginePK main window](docs/screenshots/gui-main.png)
 
@@ -47,6 +47,7 @@ EnginePK has no playing strength of its own — it is the **referee + scheduler*
 - **Stop confirmation** (three choices): `Keep playing`; `Stop & save progress` (immediately stops every thinking engine and saves finished results plus all in-progress games, so the next resume continues from the current boards); `Stop without saving` (discards the task session and unfinished games; complete archived records stay on disk).
 - **Parallel overview**: `● In progress` (amber border, listed first) and `✓ Finished` (muted fill + result) are distinguished by badge, color and background; **View** switches the main board.
 - **Left match history**: standings, the move list (scrollable) and finished games can all be collapsed.
+- **Force a different move on rule violation**: under Match settings → Game options, a repetition violation (perpetual check / chase) stops being an immediate loss — the move is rejected and the offender must choose another legal move (`go ... searchmoves`); with no alternative, or when an engine ignores searchmoves, the normal loss applies. CLI: `--force-change-move`.
 - **Settings page**: the top menus open full-page settings (format → opening → time → match options → rule explanation).
 
 ![Parallel games: in-progress and finished badges](docs/screenshots/gui-parallel.png)
@@ -103,7 +104,7 @@ cargo build --release --bins
 cargo test
 ```
 
-Automated tests: **100 passed, 2 ignored** (the live cloud database and live GitHub Releases checks). See [docs/TEST_REPORT.md](docs/TEST_REPORT.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Automated tests: **103 passed, 2 ignored** (the live cloud database and live GitHub Releases checks). See [docs/TEST_REPORT.md](docs/TEST_REPORT.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Boundaries and licenses
 

@@ -865,6 +865,20 @@ impl GuiApp {
                             "On (default): raw per-engine communication goes to <output>/logs and failures write crash reports to logs/crashes. Off: new games create no engine logs or crash-report files.",
                         ))
                         .changed();
+                    ui.add_space(12.0);
+                    changed |= ui
+                        .checkbox(
+                            &mut game.force_change_move,
+                            i18n::t(
+                                "若犯规则强行变招",
+                                "Force a different move on rule violation",
+                            ),
+                        )
+                        .on_hover_text(i18n::t(
+                            "开启后：长将 / 长捉等循环违例不直接判负，而是拒绝该着并让犯例方另选合法着法（通过 go searchmoves 限制；不支持该参数的 UCCI 引擎仍按原规则判负）。关闭（默认）：按棋规直接判负。",
+                            "On: a repetition violation (perpetual check / chase) is not an immediate loss; the move is rejected and the same side must choose another legal move (restricted via go searchmoves; UCCI engines without searchmoves support fall back to the normal loss). Off (default): adjudicate the loss immediately.",
+                        ))
+                        .changed();
                 });
             });
         });
