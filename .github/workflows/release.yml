@@ -176,6 +176,8 @@ jobs:
 
       - name: Create GitHub Release and upload assets
         uses: softprops/action-gh-release@v2
+        env:
+          RELEASE_BASE: ${{ github.server_url }}/${{ github.repository }}/releases/download/${{ inputs.tag || github.ref_name }}
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           name: EnginePK ${{ inputs.tag || github.ref_name }}
@@ -198,15 +200,15 @@ jobs:
 
             ### 下载 / Downloads
 
-            | 平台 | 架构 | 文件 |
+            | 平台 | 架构 | 文件（点击直接下载） |
             |---|---|---|
-            | Windows | x64 | `enginepk-${{ needs.meta.outputs.version }}-windows-x64.zip` |
-            | Windows | ARM64 | `enginepk-${{ needs.meta.outputs.version }}-windows-arm64.zip` |
-            | Linux | x64 | `enginepk-${{ needs.meta.outputs.version }}-linux-x64.tar.gz` · `enginepk_${{ needs.meta.outputs.version }}_amd64.deb` · `enginepk-${{ needs.meta.outputs.version }}-1.x86_64.rpm` |
-            | Linux | ARM64 | `enginepk-${{ needs.meta.outputs.version }}-linux-arm64.tar.gz` · `enginepk_${{ needs.meta.outputs.version }}_arm64.deb` · `enginepk-${{ needs.meta.outputs.version }}-1.aarch64.rpm` |
-            | macOS | Apple Silicon | `enginepk-${{ needs.meta.outputs.version }}-macos-arm64.tar.gz` · `enginepk-${{ needs.meta.outputs.version }}-macos-arm64.dmg` |
-            | macOS | Intel | `enginepk-${{ needs.meta.outputs.version }}-macos-x64.tar.gz` · `enginepk-${{ needs.meta.outputs.version }}-macos-x64.dmg` |
-            | 校验 / Checksums | — | `SHA256SUMS-${{ needs.meta.outputs.version }}.txt` |
+            | Windows | x64 | [`enginepk-${{ needs.meta.outputs.version }}-windows-x64.zip`](${{ env.RELEASE_BASE }}/enginepk-${{ needs.meta.outputs.version }}-windows-x64.zip) |
+            | Windows | ARM64 | [`enginepk-${{ needs.meta.outputs.version }}-windows-arm64.zip`](${{ env.RELEASE_BASE }}/enginepk-${{ needs.meta.outputs.version }}-windows-arm64.zip) |
+            | Linux | x64 | [`enginepk-${{ needs.meta.outputs.version }}-linux-x64.tar.gz`](${{ env.RELEASE_BASE }}/enginepk-${{ needs.meta.outputs.version }}-linux-x64.tar.gz) · [`enginepk_${{ needs.meta.outputs.version }}_amd64.deb`](${{ env.RELEASE_BASE }}/enginepk_${{ needs.meta.outputs.version }}_amd64.deb) · [`enginepk-${{ needs.meta.outputs.version }}-1.x86_64.rpm`](${{ env.RELEASE_BASE }}/enginepk-${{ needs.meta.outputs.version }}-1.x86_64.rpm) |
+            | Linux | ARM64 | [`enginepk-${{ needs.meta.outputs.version }}-linux-arm64.tar.gz`](${{ env.RELEASE_BASE }}/enginepk-${{ needs.meta.outputs.version }}-linux-arm64.tar.gz) · [`enginepk_${{ needs.meta.outputs.version }}_arm64.deb`](${{ env.RELEASE_BASE }}/enginepk_${{ needs.meta.outputs.version }}_arm64.deb) · [`enginepk-${{ needs.meta.outputs.version }}-1.aarch64.rpm`](${{ env.RELEASE_BASE }}/enginepk-${{ needs.meta.outputs.version }}-1.aarch64.rpm) |
+            | macOS | Apple Silicon | [`enginepk-${{ needs.meta.outputs.version }}-macos-arm64.tar.gz`](${{ env.RELEASE_BASE }}/enginepk-${{ needs.meta.outputs.version }}-macos-arm64.tar.gz) · [`enginepk-${{ needs.meta.outputs.version }}-macos-arm64.dmg`](${{ env.RELEASE_BASE }}/enginepk-${{ needs.meta.outputs.version }}-macos-arm64.dmg) |
+            | macOS | Intel | [`enginepk-${{ needs.meta.outputs.version }}-macos-x64.tar.gz`](${{ env.RELEASE_BASE }}/enginepk-${{ needs.meta.outputs.version }}-macos-x64.tar.gz) · [`enginepk-${{ needs.meta.outputs.version }}-macos-x64.dmg`](${{ env.RELEASE_BASE }}/enginepk-${{ needs.meta.outputs.version }}-macos-x64.dmg) |
+            | 校验 / Checksums | — | [`SHA256SUMS-${{ needs.meta.outputs.version }}.txt`](${{ env.RELEASE_BASE }}/SHA256SUMS-${{ needs.meta.outputs.version }}.txt) · [`SHA256SUMS-macos-${{ needs.meta.outputs.version }}.txt`](${{ env.RELEASE_BASE }}/SHA256SUMS-macos-${{ needs.meta.outputs.version }}.txt) |
 
             > macOS 构建由单独的 `Release macOS`（workflow_dispatch）工作流在 GitHub macOS runner 可用时补传；Windows / Linux 发布不再被 macOS 排队阻塞。
 
